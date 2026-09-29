@@ -913,7 +913,23 @@ void Application::HandleCustomMessage(const cJSON* root) {
         const bool restore_low_power = GetDeviceState() == kDeviceStateIdle;
         board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
         board.GetDisplay()->PrepareGalleryDownload();
-        succeeded = RoleAnimationStore::GetInstance().Apply(params, request_id->valuestring);
+        succeeded = RoleAnimationStore::GetInstance().Apply(params, request_id->valuestring,
+            [this, request_id](int percent, const char* stage) {
+                if (management_client_ == nullptr || !management_client_->IsConnected()) return;
+                auto message = cJSON_CreateObject();
+                cJSON_AddStringToObject(message, "type", "custom");
+                auto result = cJSON_AddObjectToObject(message, "payload");
+                cJSON_AddStringToObject(result, "requestId", request_id->valuestring);
+                cJSON_AddStringToObject(result, "status", "RUNNING");
+                cJSON_AddNumberToObject(result, "progress", percent);
+                cJSON_AddStringToObject(result, "stage", stage);
+                auto serialized = cJSON_PrintUnformatted(message);
+                if (serialized != nullptr) {
+                    management_client_->Send(serialized);
+                    cJSON_free(serialized);
+                }
+                cJSON_Delete(message);
+            });
         if (!succeeded) RoleAnimationStore::GetInstance().Resume();
         if (restore_low_power) board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
         command_changes_telemetry = succeeded;

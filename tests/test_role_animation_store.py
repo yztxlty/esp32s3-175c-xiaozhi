@@ -43,6 +43,16 @@ def test_role_animation_commands_report_exact_manifest_and_query_same_snapshot()
     assert 'RoleAnimationStore::GetInstance().AddReported(reported, request_id->valuestring)' in application
 
 
+def test_role_animation_reports_verified_file_progress_before_final_receipt():
+    source = (ROOT / 'main/device_content/role_animation_store.cc').read_text()
+    application = (ROOT / 'main/application.cc').read_text()
+    assert 'progress(5, "DOWNLOADING")' in source
+    assert 'progress(5 + 75 * incoming_actions.size() / count, "DOWNLOADING")' in source
+    assert 'progress(90, "VERIFYING")' in source
+    assert 'cJSON_AddStringToObject(result, "status", "RUNNING")' in application
+    assert 'cJSON_AddNumberToObject(result, "progress", percent)' in application
+
+
 def test_animation_report_exposes_gallery_space_for_set_replacement_check():
     source = (ROOT / "main/device_content/role_animation_store.cc").read_text()
     reported = source[source.index("void RoleAnimationStore::AddReported"):].split("\n}", 1)[0]

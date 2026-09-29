@@ -262,7 +262,8 @@ bool RoleAnimationStore::SaveManifest(const std::string& slot, const cJSON* mani
     return std::rename(temporary.c_str(), path.c_str()) == 0;
 }
 
-bool RoleAnimationStore::Apply(const cJSON* params, const std::string& request_id) {
+bool RoleAnimationStore::Apply(const cJSON* params, const std::string& request_id,
+                               const std::function<void(int, const char*)>& progress) {
     const cJSON* manifest =
         cJSON_IsObject(params) ? cJSON_GetObjectItem(params, "manifest") : nullptr;
     if (!cJSON_IsObject(manifest))
@@ -290,6 +291,7 @@ bool RoleAnimationStore::Apply(const cJSON* params, const std::string& request_i
     const int count = cJSON_GetArraySize(actions);
     if (count < 1 || count > 5)
         return false;
+    if (progress) progress(5, "DOWNLOADING");
 
     const std::vector<Item> previous_items = items_;
     std::vector<Item> incoming_actions;
@@ -364,9 +366,11 @@ bool RoleAnimationStore::Apply(const cJSON* params, const std::string& request_i
         }
         incoming_actions.push_back({action->valuestring, asset->valuestring,
                                     asset_version->valueint, path, sha->valuestring, size});
+        if (progress) progress(5 + 75 * incoming_actions.size() / count, "DOWNLOADING");
     }
     if (CanonicalManifestSha256(manifest) != expected_sha->valuestring)
         return rollback();
+    if (progress) progress(90, "VERIFYING");
     const std::string active_slot = companion.GetString("role_anim_slot", "a");
     const std::string inactive_slot = active_slot == "a" ? "b" : "a";
     last_request_id_ = request_id;

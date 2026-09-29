@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -20,7 +21,8 @@ public:
     static RoleAnimationStore& GetInstance();
 
     bool Load();
-    bool Apply(const cJSON* params, const std::string& request_id);
+    bool Apply(const cJSON* params, const std::string& request_id,
+               const std::function<void(int, const char*)>& progress = {});
     bool Show(const std::string& action_code);
     void Resume();
     void Restore();
