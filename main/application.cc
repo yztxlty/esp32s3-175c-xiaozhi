@@ -1,4 +1,5 @@
 #include "application.h"
+#include "diagnostics/client.h"
 #include "board.h"
 #include "display.h"
 #include "system_info.h"
@@ -82,10 +83,13 @@ bool Application::SetDeviceState(DeviceState state) {
     if ((state == kDeviceStateListening || state == kDeviceStateSpeaking) &&
         !voice_session_active_.load()) return false;
     if (state == kDeviceStateIdle) voice_session_active_ = false;
-    return state_machine_.TransitionTo(state);
+    const bool changed = state_machine_.TransitionTo(state);
+    if (changed) ygsoul::diagnostics::Client::GetInstance().Record("state", DeviceStateMachine::GetStateName(state));
+    return changed;
 }
 
 void Application::Initialize() {
+    ygsoul::diagnostics::Client::GetInstance().Initialize();
     ESP_LOGI(TAG, "Boot reset reason=%d", static_cast<int>(esp_reset_reason()));
     auto& board = Board::GetInstance();
     SetDeviceState(kDeviceStateStarting);
@@ -660,6 +664,7 @@ void Application::InitializeProtocol() {
     });
 
     protocol_->OnNetworkError([this](const std::string& message) {
+        ygsoul::diagnostics::Client::GetInstance().Record("network", "VOICE_TRANSPORT_ERROR", true);
         last_error_message_ = message;
         xEventGroupSetBits(event_group_, MAIN_EVENT_ERROR);
     });

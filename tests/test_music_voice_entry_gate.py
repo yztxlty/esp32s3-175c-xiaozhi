@@ -30,10 +30,16 @@ def test_unsolicited_voice_cannot_leave_standby(tmp_path):
 #include <cassert>
 enum DeviceState { kDeviceStateIdle, kDeviceStateListening, kDeviceStateSpeaking,
                    kDeviceStateConnecting, kDeviceStateWifiConfiguring };
+namespace ygsoul { namespace diagnostics { struct Client {
+    static Client& GetInstance() { static Client c; return c; }
+    void Record(const char*, const char*) {}
+}; } }
 struct StateMachine {
+    static const char* GetStateName(DeviceState) { return "state"; }
     DeviceState state = kDeviceStateIdle;
     bool TransitionTo(DeviceState next) { state = next; return true; }
 };
+using DeviceStateMachine = StateMachine;
 struct Application {
     StateMachine state_machine_;
     std::atomic_bool voice_session_active_{false};
@@ -104,7 +110,12 @@ enum ListeningMode { kListeningModeAutoStop };
 enum PowerSaveLevel { PERFORMANCE };
 enum { kAbortReasonWakeWordDetected };
 namespace Lang { namespace Sounds { constexpr int OGG_POPUP = 0; } }
+namespace ygsoul { namespace diagnostics { struct Client {
+    static Client& GetInstance() { static Client c; return c; }
+    void Record(const char*, const char*) {}
+}; } }
 struct StateMachine {
+    static const char* GetStateName(DeviceState) { return "state"; }
     DeviceState state = kDeviceStateIdle;
     bool TransitionTo(DeviceState next) { state = next; return true; }
 };
@@ -129,6 +140,7 @@ struct Board {
     static Board& GetInstance() { static Board board; return board; }
     void SetPowerSaveLevel(PowerSaveLevel) {}
 };
+using DeviceStateMachine = StateMachine;
 struct Application {
     StateMachine state_machine_;
     std::atomic_bool voice_session_active_{false}, music_player_visible_{false};

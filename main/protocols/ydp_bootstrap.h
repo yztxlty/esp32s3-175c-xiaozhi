@@ -1,6 +1,7 @@
 #pragma once
 
 #include <functional>
+#include <mutex>
 #include <string>
 
 struct cJSON;
@@ -50,6 +51,7 @@ private:
     void Prove(const std::string& ydp_endpoint, const char* purpose, const char* path,
                ActivateCallback callback, const cJSON* reset = nullptr);
 
+    std::mutex proof_mutex_;
     std::string product_key_;
     std::string device_id_;
     int key_version_ = 1;

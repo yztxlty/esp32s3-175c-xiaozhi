@@ -1,6 +1,7 @@
 #include "ydp_bootstrap.h"
 
 #include "ydp_device_auth.h"
+#include "diagnostics/client.h"
 #include "device_content/factory_reset.h"
 
 #include <algorithm>
@@ -188,6 +189,7 @@ void YdpBootstrap::ResetSync(const std::string& ydp_endpoint, const cJSON* reset
 
 void YdpBootstrap::Prove(const std::string& ydp_endpoint, const char* purpose, const char* path,
                          ActivateCallback callback, const cJSON* reset) {
+    std::lock_guard<std::mutex> proof_guard(proof_mutex_);
     const std::string device_id = device_id_.empty() ? CanonicalDeviceId() : device_id_;
     const std::string product_key = product_key_.empty() ? "ESP32S3" : product_key_;
     const std::string firmware_version = esp_app_get_description()->version;
@@ -304,6 +306,8 @@ void YdpBootstrap::Prove(const std::string& ydp_endpoint, const char* purpose, c
         if (callback) callback(false, {}, "reset_context_persist_failed");
         return;
     }
+    ygsoul::diagnostics::Client::GetInstance().Configure(device_id, ydp_endpoint, cJSON_GetObjectItemCaseSensitive(response_json, "diagnostics"),
+        cJSON_IsString(binding_version) ? binding_version->valuestring : "");
     cJSON_Delete(response_json);
     ESP_LOGI(kTag, "Secure %s succeeded for device %s", purpose, device_id.c_str());
     if (callback) callback(true, credentials, "");
