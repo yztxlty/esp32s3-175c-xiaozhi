@@ -506,7 +506,7 @@ private:
         size_t pixel_bytes = 0, width = 0, height = 0, stride = 0;
         const bool decoded = jpeg_to_image(source, length, &pixels, &pixel_bytes,
                                            &width, &height, &stride) == ESP_OK;
-        if (!decoded || width != 466 || height != 466) {
+        if (!decoded || (width != 360 && width != 466) || height != width) {
             if (pixels) heap_caps_free(pixels);
             return false;
         }
@@ -984,6 +984,8 @@ private:
                                            static_cast<size_t>(default_watch_face_end - default_watch_face_start))) {
             auto image = lv_image_create(launcher_content_);
             lv_image_set_src(image, watch_face_asset_->image_dsc());
+            lv_image_set_pivot(image, 0, 0);
+            lv_image_set_scale(image, 466 * 256 / watch_face_asset_->image_dsc()->header.w);
             lv_obj_set_pos(image, 0, 0);
         }
         watch_time_label_ = CreateWatchRegionLabel("--:--", 128, 310, 210, 56, lv_color_white());

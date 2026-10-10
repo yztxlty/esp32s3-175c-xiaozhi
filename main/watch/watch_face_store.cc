@@ -91,8 +91,8 @@ bool WatchFaceStore::Apply(const cJSON* params) {
     auto height = cJSON_GetObjectItem(file, "height");
     if (!cJSON_IsString(url) || !cJSON_IsString(sha) || !cJSON_IsNumber(bytes) ||
         !cJSON_IsString(format) || strcmp(format->valuestring, "jpg") != 0 ||
-        !cJSON_IsNumber(width) || width->valueint != 466 ||
-        !cJSON_IsNumber(height) || height->valueint != 466) return false;
+        !cJSON_IsNumber(width) || (width->valueint != 360 && width->valueint != 466) ||
+        !cJSON_IsNumber(height) || height->valueint != width->valueint) return false;
 
     Settings current("watch_face", false);
     if (current.GetString("resource") == resource->valuestring &&
