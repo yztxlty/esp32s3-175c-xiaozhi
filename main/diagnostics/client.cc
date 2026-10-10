@@ -49,7 +49,7 @@ void Client::Initialize() {
     const char* name=reason>=0 && reason<=10 ? names[reason] : "OTHER";
     Record("system",name,reason==ESP_RST_PANIC||reason==ESP_RST_INT_WDT||reason==ESP_RST_TASK_WDT||reason==ESP_RST_WDT||reason==ESP_RST_BROWNOUT);
 }
-void Client::Configure(const std::string& id, const std::string& endpoint, const cJSON* config, const std::string& binding_version) {
+void Client::Configure(const std::string& id, const std::string& endpoint, const cJSON* config, const std::string& binding_version, int64_t server_time) {
     std::lock_guard<std::mutex> guard(mutex_);
     if (!cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(config,"enabled"))) {
         ESP_LOGI("Diagnostics","Configuration disabled"); config_={}; return;
@@ -57,7 +57,8 @@ void Client::Configure(const std::string& id, const std::string& endpoint, const
     auto* schema=cJSON_GetObjectItemCaseSensitive(config,"schemaVersion");
     auto* expiry=cJSON_GetObjectItemCaseSensitive(config,"expiresAt");
     const auto base=Text(config,"baseUrl"), token=Text(config,"token");
-    const time_t now=time(nullptr);
+    // 现有OTA显示时钟含时区偏移，凭证寿命使用认证挑战的UTC秒。
+    const int64_t now=server_time ? server_time : time(nullptr);
     if (!cJSON_IsNumber(schema)||schema->valueint!=1||!cJSON_IsNumber(expiry)||
         base!=endpoint+"/ydp/v1/diagnostics"||base.rfind("https://",0)!=0||token.empty()||id.empty()||
         token.find_first_of("\r\n")!=std::string::npos||id.find_first_of("\r\n")!=std::string::npos||

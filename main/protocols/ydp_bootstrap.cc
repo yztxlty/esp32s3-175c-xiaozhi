@@ -307,7 +307,7 @@ void YdpBootstrap::Prove(const std::string& ydp_endpoint, const char* purpose, c
         return;
     }
     ygsoul::diagnostics::Client::GetInstance().Configure(device_id, ydp_endpoint, cJSON_GetObjectItemCaseSensitive(response_json, "diagnostics"),
-        cJSON_IsString(binding_version) ? binding_version->valuestring : "");
+        cJSON_IsString(binding_version) ? binding_version->valuestring : "", std::stoll(timestamp)/1000);
     cJSON_Delete(response_json);
     ESP_LOGI(kTag, "Secure %s succeeded for device %s", purpose, device_id.c_str());
     if (callback) callback(true, credentials, "");

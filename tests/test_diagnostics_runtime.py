@@ -114,6 +114,9 @@ int main(){
  assert(paths.size()==requests+1); // 超时先查，已收到不重复PUT。
  c.Configure("DEVICE-1","https://test",config,"binding-2");
  assert(c.automatic_.event_id.empty()&&c.ring_.Count()==0);
+ cJSON_SetNumberValue(cJSON_GetObjectItem(config,"expiresAt"),1700003600);
+ c.Configure("DEVICE-1","https://test",config,"binding-2",1700000000);
+ assert(c.config_.valid_until==3601000); // 凭证时钟必须使用认证服务器时间，不受显示时区影响。
  cJSON_Delete(config);
 }
 '''

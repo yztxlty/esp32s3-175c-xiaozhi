@@ -9,7 +9,7 @@ class Client {
 public:
     static Client& GetInstance();
     void Initialize();
-    void Configure(const std::string& device_id, const std::string& endpoint, const cJSON* config, const std::string& binding_version = "");
+    void Configure(const std::string& device_id, const std::string& endpoint, const cJSON* config, const std::string& binding_version = "", int64_t server_time = 0);
     void Record(const char* module, const char* event, bool abnormal = false);
 private:
     struct Config {
