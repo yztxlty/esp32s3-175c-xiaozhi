@@ -155,6 +155,7 @@ private:
     bool show_tts_text_ = true;
     std::string tts_display_text_;
     std::atomic_bool refreshing_role_voice_{false};
+    std::atomic_bool animation_worker_active_{false};
     int clock_ticks_ = 0;
     TaskHandle_t activation_task_handle_ = nullptr;
 

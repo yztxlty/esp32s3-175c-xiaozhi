@@ -108,6 +108,7 @@ def test_clear_storage_erases_transient_flash_without_touching_valid_pack():
     assets = (ROOT / "main/assets.cc").read_text()
     header = (ROOT / "main/assets.h").read_text()
     application = (ROOT / "main/application.cc").read_text()
+    board = (ROOT / "main/boards/common/wifi_board.cc").read_text()
     start = assets.index('bool Assets::PurgeTransient()')
     end = assets.find('\nbool ', start + 1)
     body = assets[start:] if end < 0 else assets[start:end]
@@ -121,6 +122,9 @@ def test_clear_storage_erases_transient_flash_without_touching_valid_pack():
     assert 'pack_layout_known_' in header
     assert 'strcmp(command->valuestring, "clearStorage") == 0' in application
     assert 'Assets::GetInstance().PurgeTransient()' in application
+    assert 'if (!pack_valid_)' in body
+    assert 'assetsTransientBytes' in board
+    assert 'storageReclaimedBytes' in application
 
 
 def test_active_role_command_persists_and_reports_role_and_voice_ids():

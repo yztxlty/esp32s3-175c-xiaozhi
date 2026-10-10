@@ -439,7 +439,7 @@ std::string WifiBoard::GetDeviceStatusJson() {
     cJSON_AddNumberToObject(capability, "width", 466);
     cJSON_AddNumberToObject(capability, "height", 466);
     cJSON_AddNumberToObject(capability, "maxFps", 10);
-    cJSON_AddNumberToObject(capability, "maxFileBytes", 512 * 1024);
+    cJSON_AddNumberToObject(capability, "maxFileBytes", 1024 * 1024);
     cJSON_AddNumberToObject(capability, "maxActions", 5);
     cJSON_AddBoolToObject(capability, "atomicApply", true);
 
@@ -491,6 +491,7 @@ std::string WifiBoard::GetDeviceStatusJson() {
     auto storage_total = assets.GetTotalSize();
     cJSON_AddNumberToObject(root, "storageFree", storage_free);
     cJSON_AddNumberToObject(root, "storageTotal", storage_total);
+    cJSON_AddNumberToObject(root, "assetsTransientBytes", assets.GetTransientSize());
     if (storage_total >= 1024 * 1024) {
         int total_mb = static_cast<int>(storage_total / (1024 * 1024));
         int free_mb = static_cast<int>(storage_free / (1024 * 1024));

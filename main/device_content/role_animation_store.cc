@@ -10,6 +10,8 @@
 #include <chrono>
 
 #include <esp_log.h>
+#include <esp_heap_caps.h>
+#include <freertos/task.h>
 #include <cJSON.h>
 #include <mbedtls/sha256.h>
 
@@ -22,7 +24,7 @@
 #define TAG "RoleAnimationStore"
 
 namespace {
-constexpr size_t kMaxFileBytes = 512 * 1024;
+constexpr size_t kMaxFileBytes = 1024 * 1024;
 constexpr size_t kMaxTotalBytes = 5 * kMaxFileBytes;
 
 std::string DigestHex(const unsigned char digest[32]) {
@@ -45,13 +47,46 @@ bool SupportedAction(const std::string& action) {
            action == "speaking" || action == "thinking";
 }
 
+bool VerifyExisting(const std::string& path, const std::string& sha256, size_t expected_bytes) {
+    FILE* file = fopen(path.c_str(), "rb");
+    if (!file) return false;
+    mbedtls_sha256_context sha;
+    mbedtls_sha256_init(&sha);
+    mbedtls_sha256_starts(&sha, 0);
+    unsigned char head[4] = {};
+    char buffer[4096];
+    size_t total = 0;
+    while (total < expected_bytes) {
+        const size_t read = fread(buffer, 1, std::min(sizeof(buffer), expected_bytes - total), file);
+        if (!read) break;
+        if (total < sizeof(head))
+            memcpy(head + total, buffer, std::min(read, sizeof(head) - total));
+        mbedtls_sha256_update(&sha, reinterpret_cast<unsigned char*>(buffer), read);
+        total += read;
+    }
+    const bool exact_size = total == expected_bytes && fgetc(file) == EOF;
+    fclose(file);
+    unsigned char digest[32];
+    mbedtls_sha256_finish(&sha, digest);
+    mbedtls_sha256_free(&sha);
+    std::string expected = sha256;
+    std::transform(expected.begin(), expected.end(), expected.begin(), ::tolower);
+    return exact_size && head[0] == 0x89 && memcmp(head + 1, "EAF", 3) == 0 &&
+           DigestHex(digest) == expected;
+}
+
 bool Download(const std::string& url, const std::string& path, const std::string& sha256,
-              size_t expected_bytes) {
+              size_t expected_bytes, const char** failure_code,
+              const std::function<bool()>& cancelled,
+              const std::function<void(size_t)>& received) {
+    *failure_code = "role_animation_download_failed";
     if (url.rfind("https://", 0) != 0 || sha256.size() != 64 || expected_bytes == 0 ||
-        expected_bytes > kMaxFileBytes)
+        expected_bytes > kMaxFileBytes) {
+        *failure_code = "role_animation_manifest_invalid";
         return false;
+    }
     auto http = Board::GetInstance().GetNetwork()->CreateHttp(3);
-    http->SetTimeout(90000);
+    http->SetTimeout(10000);
     http->SetHeader("Device-Id", SystemInfo::GetDeviceId().c_str());
     if (!http->Open("GET", url) || http->GetStatusCode() != 200 ||
         http->GetBodyLength() != expected_bytes) {
@@ -63,6 +98,8 @@ bool Download(const std::string& url, const std::string& path, const std::string
     }
     FILE* file = fopen(path.c_str(), "wb");
     if (!file) {
+        *failure_code = "role_animation_storage_write_failed";
+        ESP_LOGE(TAG, "Animation staging open failed: errno=%d", errno);
         http->Close();
         return false;
     }
@@ -74,11 +111,30 @@ bool Download(const std::string& url, const std::string& path, const std::string
     size_t total = 0;
     bool ok = true;
     while (total < expected_bytes) {
-        if (FactoryReset::Pending()) { ok = false; break; }
+        if (cancelled()) {
+            *failure_code = "role_animation_cancelled";
+            ok = false;
+            break;
+        }
         const int read = http->Read(buffer, std::min(sizeof(buffer), expected_bytes - total));
-        if (FactoryReset::Pending() || read <= 0 || fwrite(buffer, 1, read, file) != static_cast<size_t>(read)) {
-            ESP_LOGE(TAG, "Animation download stopped: read=%d received=%u expected=%u",
-                     read, static_cast<unsigned>(total), static_cast<unsigned>(expected_bytes));
+        if (cancelled()) {
+            *failure_code = "role_animation_cancelled";
+            ok = false;
+            break;
+        }
+        if (read <= 0) {
+            ESP_LOGE(TAG, "Animation download stopped: read=%d received=%u expected=%u tcpError=%d internalFree=%u internalMin=%u",
+                     read, static_cast<unsigned>(total), static_cast<unsigned>(expected_bytes),
+                     http->GetLastError(),
+                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                     static_cast<unsigned>(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL)));
+            ok = false;
+            break;
+        }
+        if (fwrite(buffer, 1, read, file) != static_cast<size_t>(read)) {
+            *failure_code = "role_animation_storage_write_failed";
+            ESP_LOGE(TAG, "Animation staging write failed: errno=%d received=%u", errno,
+                     static_cast<unsigned>(total));
             ok = false;
             break;
         }
@@ -86,9 +142,17 @@ bool Download(const std::string& url, const std::string& path, const std::string
             memcpy(head + total, buffer, std::min<size_t>(read, sizeof(head) - total));
         mbedtls_sha256_update(&sha, reinterpret_cast<unsigned char*>(buffer), read);
         total += read;
+        received(total);
     }
-    ok = ok && total == expected_bytes && head[0] == 0x89 && memcmp(head + 1, "EAF", 3) == 0;
-    ok = ok && fflush(file) == 0;
+    const bool valid_header = head[0] == 0x89 && memcmp(head + 1, "EAF", 3) == 0;
+    if (ok && total == expected_bytes && !valid_header)
+        *failure_code = "role_animation_file_invalid";
+    ok = ok && total == expected_bytes && valid_header;
+    if (fflush(file) != 0) {
+        *failure_code = "role_animation_storage_write_failed";
+        ESP_LOGE(TAG, "Animation staging flush failed: errno=%d", errno);
+        ok = false;
+    }
     fclose(file);
     http->Close();
     unsigned char digest[32];
@@ -96,6 +160,7 @@ bool Download(const std::string& url, const std::string& path, const std::string
     mbedtls_sha256_free(&sha);
     std::string expected = sha256;
     std::transform(expected.begin(), expected.end(), expected.begin(), ::tolower);
+    if (ok && DigestHex(digest) != expected) *failure_code = "role_animation_file_invalid";
     if (!ok || DigestHex(digest) != expected)
         ESP_LOGE(TAG, "Animation file validation failed: bytes=%u expected=%u",
                  static_cast<unsigned>(total), static_cast<unsigned>(expected_bytes));
@@ -152,12 +217,33 @@ bool RoleAnimationStore::StopForFactoryReset() {
     return writer.try_lock_for(std::chrono::seconds(15));
 }
 
+bool RoleAnimationStore::RequestCancel(const std::string& request_id) {
+    std::lock_guard<std::recursive_mutex> state_lock(state_mutex_);
+    std::lock_guard<std::mutex> lock(apply_mutex_);
+    if (request_id.empty() || request_id == last_request_id_ || committing_) return false;
+    if (active_request_id_.empty()) return true;  // 重启后原命令已消失，尚未提交。
+    if (active_request_id_ != request_id) return false;
+    cancel_requested_ = true;
+    return true;
+}
+
+bool RoleAnimationStore::IsApplying() const {
+    std::lock_guard<std::mutex> lock(apply_mutex_);
+    return !active_request_id_.empty();
+}
+
+bool RoleAnimationStore::IsApplyingRequest(const std::string& request_id) const {
+    std::lock_guard<std::mutex> lock(apply_mutex_);
+    return !request_id.empty() && active_request_id_ == request_id;
+}
+
 std::string RoleAnimationStore::ManifestPath(const std::string& slot) const {
     return ContentStorage::GetInstance().GetPath(ContentStorage::Category::Gallery,
                                                  "role_animation_" + slot + ".jsn");
 }
 
 bool RoleAnimationStore::Load() {
+    std::lock_guard<std::recursive_mutex> state_lock(state_mutex_);
     const std::string slot = Settings("companion", false).GetString("role_anim_slot");
     if (slot != "a" && slot != "b")
         return true;
@@ -272,9 +358,34 @@ bool RoleAnimationStore::SaveManifest(const std::string& slot, const cJSON* mani
 }
 
 bool RoleAnimationStore::Apply(const cJSON* params, const std::string& request_id,
-                               const std::function<void(int, const char*)>& progress) {
+                               const std::function<void(int, const char*)>& progress,
+                               const char** failure_code) {
     std::lock_guard<std::timed_mutex> write_lock(reset_write_mutex_);
-    if (reset_requested_.load() || FactoryReset::Pending()) return false;
+    if (reset_requested_.load() || FactoryReset::Pending()) {
+        if (failure_code) *failure_code = "reset_in_progress";
+        return false;
+    }
+    std::unique_lock<std::recursive_mutex> state_lock(state_mutex_);
+    auto cancelled = [this]() {
+        std::lock_guard<std::mutex> lock(apply_mutex_);
+        return cancel_requested_ || FactoryReset::Pending();
+    };
+    auto fail = [&](const char* code, const char* stage, const char* action = "") {
+        {
+            std::lock_guard<std::mutex> lock(apply_mutex_);
+            if (active_request_id_ == request_id) {
+                active_request_id_.clear();
+                cancel_requested_ = false;
+                committing_ = false;
+            }
+        }
+        if (failure_code) *failure_code = code;
+        std::lock_guard<std::recursive_mutex> state_lock(state_mutex_);
+        ESP_LOGE(TAG, "Animation apply failed: request=%s stage=%s action=%s code=%s revision=%d galleryFree=%u",
+                 request_id.c_str(), stage, action, code, revision_,
+                 static_cast<unsigned>(ContentStorage::GetInstance().GetStats().gallery_free_bytes));
+        return false;
+    };
     const cJSON* manifest =
         cJSON_IsObject(params) ? cJSON_GetObjectItem(params, "manifest") : nullptr;
     if (!cJSON_IsObject(manifest))
@@ -294,17 +405,30 @@ bool RoleAnimationStore::Apply(const cJSON* params, const std::string& request_i
         strcmp(role->valuestring, companion.GetString("active_role").c_str()) != 0 ||
         // Cloud-only model updates can advance the server revision without changing device config.
         config->valueint < companion.GetInt("cfg_rev", 0))
-        return false;
+        return fail("role_animation_manifest_invalid", "manifest");
     if (request_id == last_request_id_)
-        return manifest_sha256_ == expected_sha->valuestring;
+        return manifest_sha256_ == expected_sha->valuestring ||
+               fail("role_animation_manifest_mismatch", "duplicate");
     if (base->valueint != revision_)
-        return false;
+        return fail("role_animation_revision_conflict", "revision");
     const int count = cJSON_GetArraySize(actions);
     if (count < 1 || count > 5)
-        return false;
+        return fail("role_animation_manifest_invalid", "action_count");
+    bool concurrent = false;
+    {
+        std::lock_guard<std::mutex> lock(apply_mutex_);
+        concurrent = !active_request_id_.empty();
+        if (!concurrent) {
+            active_request_id_ = request_id;
+            cancel_requested_ = false;
+            committing_ = false;
+        }
+    }
+    if (concurrent) return fail("role_animation_device_busy", "concurrent");
     if (progress) progress(5, "DOWNLOADING");
 
     const std::vector<Item> previous_items = items_;
+    state_lock.unlock();  // 下载期间允许取消和读取已提交快照。
     std::vector<Item> incoming_actions;
     std::vector<std::string> staged;
     auto rollback = [&staged, &previous_items]() {
@@ -317,7 +441,12 @@ bool RoleAnimationStore::Apply(const cJSON* params, const std::string& request_i
         }
         return false;
     };
+    auto fail_staged = [&](const char* code, const char* stage, const char* action = "") {
+        rollback();
+        return fail(code, stage, action);
+    };
     size_t total = 0;
+    int latest_progress = 5;
     cJSON* row = nullptr;
     cJSON_ArrayForEach (row, actions) {
         auto action = cJSON_GetObjectItem(row, "actionCode");
@@ -345,48 +474,86 @@ bool RoleAnimationStore::Apply(const cJSON* params, const std::string& request_i
             strcmp(play_mode->valuestring, "LOOP") != 0 ||
             std::any_of(incoming_actions.begin(), incoming_actions.end(),
                         [&](const Item& item) { return item.action_code == action->valuestring; }))
-            return rollback();
+            return fail_staged("role_animation_manifest_invalid", "action", cJSON_IsString(action) ? action->valuestring : "");
         const size_t size = static_cast<size_t>(bytes->valuedouble);
         total += size;
         if (size == 0 || size > kMaxFileBytes || total > kMaxTotalBytes)
-            return rollback();
+            return fail_staged("role_animation_file_too_large", "size", action->valuestring);
         const std::string stored_name = std::string("ra_") + std::string(sha->valuestring, 16) +
                                         "_" + action->valuestring + ".eaf";
         const std::string path =
             ContentStorage::GetInstance().GetPath(ContentStorage::Category::Gallery, stored_name);
         const std::string temporary = path + ".tmp";
-        if (path.empty() ||
-            !ContentStorage::GetInstance().CanReserve(ContentStorage::Category::Gallery, size) ||
-            !Download(url->valuestring, temporary, sha->valuestring, size)) {
-            ESP_LOGE(TAG, "Animation action staging failed: action=%s galleryFree=%u",
-                     action->valuestring,
-                     static_cast<unsigned>(ContentStorage::GetInstance().GetStats().gallery_free_bytes));
-            if (!temporary.empty())
+        if (cancelled()) return fail_staged("role_animation_cancelled", "cancel", action->valuestring);
+        if (path.empty()) return fail_staged("role_animation_manifest_invalid", "path", action->valuestring);
+        if (VerifyExisting(path, sha->valuestring, size)) {
+            ESP_LOGI(TAG, "Animation skipped verified file: action=%s bytes=%u", action->valuestring,
+                     static_cast<unsigned>(size));
+        } else {
+            if (!ContentStorage::GetInstance().CanReserve(ContentStorage::Category::Gallery, size))
+                return fail_staged("role_animation_storage_insufficient", "reserve", action->valuestring);
+            const char* download_failure = "role_animation_download_failed";
+            bool downloaded = false;
+            for (int attempt = 1; attempt <= 3; ++attempt) {
+                downloaded = Download(url->valuestring, temporary, sha->valuestring, size,
+                                      &download_failure, cancelled, [&](size_t received_bytes) {
+                    const int value = 5 + static_cast<int>(
+                        75 * (incoming_actions.size() * size + received_bytes) / (count * size));
+                    if (value > latest_progress) {
+                        latest_progress = value;
+                        if (progress) progress(value, "DOWNLOADING");
+                    }
+                });
+                if (downloaded) break;
+                if (!temporary.empty()) std::remove(temporary.c_str());
+                ESP_LOGW(TAG, "Animation download attempt failed: request=%s action=%s attempt=%d code=%s",
+                         request_id.c_str(), action->valuestring, attempt, download_failure);
+                if (strcmp(download_failure, "role_animation_download_failed") != 0 || attempt == 3)
+                    return fail_staged(download_failure, "download", action->valuestring);
+                vTaskDelay(pdMS_TO_TICKS(500));
+            }
+            std::remove(path.c_str());
+            if (std::rename(temporary.c_str(), path.c_str()) != 0) {
+                ESP_LOGE(TAG, "Animation staging rename failed: errno=%d", errno);
                 std::remove(temporary.c_str());
-            return rollback();
-        }
-        std::remove(path.c_str());
-        if (std::rename(temporary.c_str(), path.c_str()) != 0) {
-            std::remove(temporary.c_str());
-            return rollback();
+                return fail_staged("role_animation_storage_write_failed", "rename", action->valuestring);
+            }
         }
         staged.push_back(path);
         if (!Board::GetInstance().GetDisplay()->ValidateRoleImage(path.c_str(), "eaf")) {
-            ESP_LOGE(TAG, "Animation display validation failed: action=%s", action->valuestring);
-            return rollback();
+            return fail_staged("role_animation_display_invalid", "display", action->valuestring);
         }
         incoming_actions.push_back({action->valuestring, asset->valuestring,
                                     asset_version->valueint, path, sha->valuestring, size});
-        if (progress) progress(5 + 75 * incoming_actions.size() / count, "DOWNLOADING");
+        latest_progress = 5 + 75 * incoming_actions.size() / count;
+        if (progress) progress(latest_progress, "DOWNLOADING");
     }
     if (CanonicalManifestSha256(manifest) != expected_sha->valuestring)
-        return rollback();
+        return fail_staged("role_animation_manifest_mismatch", "checksum");
+    state_lock.lock();
+    bool cancelled_before_commit = false;
+    {
+        std::lock_guard<std::mutex> lock(apply_mutex_);
+        cancelled_before_commit = cancel_requested_;
+        if (!cancelled_before_commit) committing_ = true;
+    }
+    if (cancelled_before_commit)
+        return fail_staged("role_animation_cancelled", "cancel_before_commit");
     if (progress) progress(90, "VERIFYING");
     const std::string active_slot = companion.GetString("role_anim_slot", "a");
     const std::string inactive_slot = active_slot == "a" ? "b" : "a";
-    last_request_id_ = request_id;
-    if (!SaveManifest(inactive_slot, manifest, incoming_actions))
-        return rollback();
+    const std::string previous_request_id = last_request_id_;
+    {
+        std::lock_guard<std::mutex> lock(apply_mutex_);
+        last_request_id_ = request_id;
+    }
+    if (!SaveManifest(inactive_slot, manifest, incoming_actions)) {
+        {
+            std::lock_guard<std::mutex> lock(apply_mutex_);
+            last_request_id_ = previous_request_id;
+        }
+        return fail_staged("role_animation_storage_write_failed", "save_manifest");
+    }
     Settings writable("companion", true);
     writable.SetString("role_anim_slot", inactive_slot);
     role_id_ = role->valuestring;
@@ -401,11 +568,19 @@ bool RoleAnimationStore::Apply(const cJSON* params, const std::string& request_i
         if (!retained)
             std::remove(previous.path.c_str());
     }
+    {
+        std::lock_guard<std::mutex> lock(apply_mutex_);
+        active_request_id_.clear();
+        cancel_requested_ = false;
+        committing_ = false;
+    }
     Resume();
     return true;
 }
 
 bool RoleAnimationStore::Show(const std::string& action_code) {
+    std::lock_guard<std::recursive_mutex> state_lock(state_mutex_);
+    if (IsApplying()) return false;
     const auto item = std::find_if(items_.begin(), items_.end(), [&](const Item& value) {
         return value.action_code == action_code;
     });
@@ -420,7 +595,9 @@ bool RoleAnimationStore::Show(const std::string& action_code) {
 }
 
 void RoleAnimationStore::Resume() {
+    std::lock_guard<std::recursive_mutex> state_lock(state_mutex_);
     if (reset_requested_.load() || FactoryReset::Pending()) return;
+    if (IsApplying()) return;
     const std::string visible_action = current_action_;
     current_action_.clear();
     if (!visible_action.empty() && Show(visible_action))
@@ -429,6 +606,7 @@ void RoleAnimationStore::Resume() {
 }
 
 void RoleAnimationStore::Restore() {
+    std::lock_guard<std::recursive_mutex> state_lock(state_mutex_);
     if (current_action_.empty())
         return;
     current_action_.clear();
@@ -440,6 +618,16 @@ void RoleAnimationStore::Restore() {
 }
 
 void RoleAnimationStore::ClearForRoleChange(const std::string& role_id) {
+    {
+        std::lock_guard<std::recursive_mutex> state_lock(state_mutex_);
+        if (!role_id_.empty() && role_id_ == role_id) return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(apply_mutex_);
+        cancel_requested_ = true;
+    }
+    std::lock_guard<std::timed_mutex> write_lock(reset_write_mutex_);
+    std::lock_guard<std::recursive_mutex> state_lock(state_mutex_);
     if (!role_id_.empty() && role_id_ == role_id)
         return;
     DIR* directory = opendir("/gallery");
@@ -466,6 +654,12 @@ void RoleAnimationStore::ClearForRoleChange(const std::string& role_id) {
 }
 
 void RoleAnimationStore::Reset() {
+    {
+        std::lock_guard<std::mutex> lock(apply_mutex_);
+        cancel_requested_ = true;
+    }
+    std::lock_guard<std::timed_mutex> write_lock(reset_write_mutex_);
+    std::lock_guard<std::recursive_mutex> state_lock(state_mutex_);
     Settings("companion", true).EraseKey("role_anim_slot");
     role_id_.clear();
     revision_ = 0;
@@ -478,6 +672,7 @@ void RoleAnimationStore::Reset() {
 }
 
 void RoleAnimationStore::AddReported(cJSON* reported, const std::string& request_id) const {
+    std::lock_guard<std::recursive_mutex> state_lock(state_mutex_);
     const auto storage = ContentStorage::GetInstance().GetStats();
     cJSON_AddNumberToObject(reported, "roleAnimationGalleryUsedBytes", storage.gallery_bytes);
     cJSON_AddNumberToObject(reported, "roleAnimationGalleryFreeBytes", storage.gallery_free_bytes);

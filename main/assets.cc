@@ -648,6 +648,10 @@ bool Assets::PurgeTransient() {
         ESP_LOGW(TAG, "clearStorage: assets layout unknown, skip flash erase");
         return true;
     }
+    if (!pack_valid_) {
+        ESP_LOGE(TAG, "clearStorage: valid assets pack not confirmed, refuse erase");
+        return false;
+    }
 
     const size_t mmap_page = 64 * 1024;
     const bool unmap_first = !pack_valid_;

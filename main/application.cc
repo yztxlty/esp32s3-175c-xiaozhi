@@ -29,6 +29,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <new>
 #include <string>
 #include <freertos/queue.h>
 #include <esp_log.h>
@@ -85,6 +86,7 @@ bool Application::SetDeviceState(DeviceState state) {
 }
 
 void Application::Initialize() {
+    ESP_LOGI(TAG, "Boot reset reason=%d", static_cast<int>(esp_reset_reason()));
     auto& board = Board::GetInstance();
     SetDeviceState(kDeviceStateStarting);
 
@@ -838,6 +840,61 @@ void Application::InitializeManagementClient() {
         });
     });
     management_client_->OnMessage([this](const std::string& message) {
+        auto incoming = cJSON_Parse(message.c_str());
+        auto incoming_payload = incoming ? cJSON_GetObjectItem(incoming, "payload") : nullptr;
+        auto incoming_command = incoming_payload ? cJSON_GetObjectItem(incoming_payload, "command") : nullptr;
+        const bool animation_apply = cJSON_IsString(incoming_command) &&
+            strcmp(incoming_command->valuestring, "applyRoleAnimations") == 0;
+        if (animation_apply) {
+            auto incoming_id = cJSON_GetObjectItem(incoming_payload, "requestId");
+            const std::string request = cJSON_IsString(incoming_id) ? incoming_id->valuestring : "";
+            cJSON_Delete(incoming);
+            if (animation_worker_active_.exchange(true)) {
+                if (RoleAnimationStore::GetInstance().IsApplyingRequest(request)) {
+                    ESP_LOGI(TAG, "Animation duplicate while applying: request=%s", request.c_str());
+                    return;
+                }
+                ESP_LOGW(TAG, "Animation worker already active: request=%s", request.c_str());
+                auto reply = cJSON_CreateObject();
+                cJSON_AddStringToObject(reply, "type", "custom");
+                auto result = cJSON_AddObjectToObject(reply, "payload");
+                cJSON_AddStringToObject(result, "requestId", request.c_str());
+                cJSON_AddStringToObject(result, "status", "FAILED");
+                cJSON_AddStringToObject(result, "errorCode", "role_animation_device_busy");
+                char* body = cJSON_PrintUnformatted(reply);
+                if (body && management_client_) management_client_->Send(body);
+                if (body) cJSON_free(body);
+                cJSON_Delete(reply);
+                return;
+            }
+            struct Work { Application* app; std::string message; };
+            auto* work = new (std::nothrow) Work{this, message};
+            if (work == nullptr || xTaskCreateWithCaps([](void* arg) {
+                    std::unique_ptr<Work> job(static_cast<Work*>(arg));
+                    auto root = cJSON_Parse(job->message.c_str());
+                    if (root != nullptr) job->app->HandleCustomMessage(root);
+                    cJSON_Delete(root);
+                    job->app->animation_worker_active_ = false;
+                    vTaskDeleteWithCaps(nullptr);
+                }, "role_anim_apply", 12288, work, 2, nullptr,
+                MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) != pdPASS) {
+                delete work;
+                animation_worker_active_ = false;
+                ESP_LOGE(TAG, "Animation worker allocation failed: request=%s", request.c_str());
+                auto reply = cJSON_CreateObject();
+                cJSON_AddStringToObject(reply, "type", "custom");
+                auto result = cJSON_AddObjectToObject(reply, "payload");
+                cJSON_AddStringToObject(result, "requestId", request.c_str());
+                cJSON_AddStringToObject(result, "status", "FAILED");
+                cJSON_AddStringToObject(result, "errorCode", "role_animation_device_busy");
+                char* body = cJSON_PrintUnformatted(reply);
+                if (body && management_client_) management_client_->Send(body);
+                if (body) cJSON_free(body);
+                cJSON_Delete(reply);
+            }
+            return;
+        }
+        cJSON_Delete(incoming);
         Schedule([this, message]() {
             auto root = cJSON_Parse(message.c_str());
             auto type = root == nullptr ? nullptr : cJSON_GetObjectItem(root, "type");
@@ -871,6 +928,7 @@ void Application::HandleCustomMessage(const cJSON* root) {
     bool succeeded = false;
     bool command_changes_telemetry = false;
     bool voice_session_refresh_required = false;
+    size_t storage_reclaimed_bytes = 0;
     std::string deleted_gallery_item_id;
     const char* error_code = nullptr;
     if (FactoryReset::Pending() && strcmp(command->valuestring, "factoryReset") != 0) {
@@ -930,11 +988,17 @@ void Application::HandleCustomMessage(const cJSON* root) {
             error_code = "invalid_params";
         }
     } else if (strcmp(command->valuestring, "applyRoleAnimations") == 0) {
-        auto params = cJSON_GetObjectItem(payload, "params");
-        const bool restore_low_power = GetDeviceState() == kDeviceStateIdle;
-        board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
-        board.GetDisplay()->PrepareGalleryDownload();
-        succeeded = RoleAnimationStore::GetInstance().Apply(params, request_id->valuestring,
+        if (GetDeviceState() != kDeviceStateIdle || !audio_service_.IsIdle()) {
+            error_code = "role_animation_device_busy";
+            ESP_LOGW(TAG, "Animation delivery deferred: device is handling audio or another operation, state=%d",
+                     static_cast<int>(GetDeviceState()));
+        } else {
+            auto params = cJSON_GetObjectItem(payload, "params");
+            const char* failure_code = "role_animation_apply_failed";
+            const bool restore_low_power = GetDeviceState() == kDeviceStateIdle;
+            board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
+            board.GetDisplay()->PrepareGalleryDownload();
+            succeeded = RoleAnimationStore::GetInstance().Apply(params, request_id->valuestring,
             [this, request_id](int percent, const char* stage) {
                 if (management_client_ == nullptr || !management_client_->IsConnected()) return;
                 auto message = cJSON_CreateObject();
@@ -950,11 +1014,18 @@ void Application::HandleCustomMessage(const cJSON* root) {
                     cJSON_free(serialized);
                 }
                 cJSON_Delete(message);
-            });
-        if (!succeeded) RoleAnimationStore::GetInstance().Resume();
-        if (restore_low_power) board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
-        command_changes_telemetry = succeeded;
-        if (!succeeded) error_code = "role_animation_apply_failed";
+                }, &failure_code);
+            if (!succeeded) RoleAnimationStore::GetInstance().Resume();
+            if (restore_low_power) board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+            command_changes_telemetry = succeeded;
+            if (!succeeded) error_code = failure_code;
+        }
+    } else if (strcmp(command->valuestring, "cancelRoleAnimations") == 0) {
+        auto params = cJSON_GetObjectItem(payload, "params");
+        auto target = cJSON_IsObject(params) ? cJSON_GetObjectItem(params, "targetRequestId") : nullptr;
+        succeeded = cJSON_IsString(target) &&
+            RoleAnimationStore::GetInstance().RequestCancel(target->valuestring);
+        if (!succeeded) error_code = "role_animation_already_committed";
     } else if (strcmp(command->valuestring, "getRoleAnimations") == 0) {
         succeeded = true;
     } else if (strcmp(command->valuestring, "commitActiveRole") == 0) {
@@ -1039,7 +1110,10 @@ void Application::HandleCustomMessage(const cJSON* root) {
         }
     } else if (strcmp(command->valuestring, "clearStorage") == 0) {
         ESP_LOGI(TAG, "Custom command clearStorage requestId=%s", request_id->valuestring);
+        const size_t before = Assets::GetInstance().GetTransientSize();
         succeeded = Assets::GetInstance().PurgeTransient();
+        const size_t after = Assets::GetInstance().GetTransientSize();
+        storage_reclaimed_bytes = succeeded && before > after ? before - after : 0;
         command_changes_telemetry = succeeded;
         if (!succeeded) {
             error_code = "storage_purge_failed";
@@ -1076,17 +1150,22 @@ void Application::HandleCustomMessage(const cJSON* root) {
         command_changes_telemetry = succeeded;
         if (!succeeded) error_code = cJSON_IsString(item_id) ? "gallery_delete_failed" : "invalid_params";
     } else if (strcmp(command->valuestring, "clearGallery") == 0) {
-        board.GetDisplay()->PrepareGalleryDownload();
-        succeeded = ContentStorage::GetInstance().FormatGallery();
-        if (succeeded) {
-            GalleryStore::GetInstance().Reset();
-            RoleAnimationStore::GetInstance().Reset();
-            board.GetDisplay()->RefreshGallery();
+        if (animation_worker_active_.exchange(true)) {
+            error_code = "role_animation_device_busy";
         } else {
-            RoleAnimationStore::GetInstance().Resume();
+            board.GetDisplay()->PrepareGalleryDownload();
+            succeeded = ContentStorage::GetInstance().FormatGallery();
+            if (succeeded) {
+                GalleryStore::GetInstance().Reset();
+                RoleAnimationStore::GetInstance().Reset();
+                board.GetDisplay()->RefreshGallery();
+            } else {
+                RoleAnimationStore::GetInstance().Resume();
+            }
+            animation_worker_active_ = false;
+            if (!succeeded) error_code = "gallery_clear_failed";
         }
         command_changes_telemetry = succeeded;
-        if (!succeeded) error_code = "gallery_clear_failed";
     } else if (strcmp(command->valuestring, "unbind") == 0) {
         // CRITICAL-RUNTIME-CONTRACT: App unbind is a re-pair operation. ACK first,
         // then clear local Wi-Fi and enter provisioning; ordinary reboot never clears Wi-Fi.
@@ -1113,7 +1192,9 @@ void Application::HandleCustomMessage(const cJSON* root) {
     cJSON_AddStringToObject(response, "type", "custom");
     auto result = cJSON_AddObjectToObject(response, "payload");
     cJSON_AddStringToObject(result, "requestId", request_id->valuestring);
-    cJSON_AddStringToObject(result, "status", succeeded ? "SUCCEEDED" : "FAILED");
+    cJSON_AddStringToObject(result, "status", succeeded ? "SUCCEEDED" :
+                            (error_code && strcmp(error_code, "role_animation_cancelled") == 0)
+                            ? "CANCELLED" : "FAILED");
     if (error_code != nullptr) {
         cJSON_AddStringToObject(result, "errorCode", error_code);
     }
@@ -1148,6 +1229,7 @@ void Application::HandleCustomMessage(const cJSON* root) {
         }
         if (succeeded && strcmp(command->valuestring, "clearStorage") == 0) {
             cJSON_AddBoolToObject(reported, "storageCleaned", true);
+            cJSON_AddNumberToObject(reported, "storageReclaimedBytes", storage_reclaimed_bytes);
         }
         if (succeeded && (strcmp(command->valuestring, "applyGallery") == 0 ||
                           strcmp(command->valuestring, "deleteGalleryItem") == 0 ||

@@ -2,8 +2,8 @@
 
 #include <cstddef>
 #include <atomic>
-#include <mutex>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -24,7 +24,11 @@ public:
 
     bool Load();
     bool Apply(const cJSON* params, const std::string& request_id,
-               const std::function<void(int, const char*)>& progress = {});
+               const std::function<void(int, const char*)>& progress = {},
+               const char** failure_code = nullptr);
+    bool RequestCancel(const std::string& request_id);
+    bool IsApplying() const;
+    bool IsApplyingRequest(const std::string& request_id) const;
     bool Show(const std::string& action_code);
     void Resume();
     void Restore();
@@ -48,4 +52,9 @@ private:
     int revision_ = 0;
     std::string current_action_;
     std::vector<Item> items_;
+    mutable std::recursive_mutex state_mutex_;
+    mutable std::mutex apply_mutex_;
+    std::string active_request_id_;
+    bool cancel_requested_ = false;
+    bool committing_ = false;
 };

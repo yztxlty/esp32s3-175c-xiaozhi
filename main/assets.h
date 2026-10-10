@@ -47,6 +47,7 @@ public:
     size_t GetUsedSize() const {
         return partition_valid_ ? used_size_ + transient_size_ : 0;
     }
+    size_t GetTransientSize() const { return partition_valid_ ? transient_size_ : 0; }
     bool PurgeTransient();
 
 private:
