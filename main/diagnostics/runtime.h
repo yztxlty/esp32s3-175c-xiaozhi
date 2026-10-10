@@ -11,7 +11,7 @@ class Ring {
     size_t bytes_ = 0;
 public:
     void Add(uint64_t ms, std::string line) {
-        if (line.empty() || line.size() > 2048 || line.back() != '\n') return;
+        if (line.size() <= 1 || line.size() > 2048 || line.back() != '\n') return;
         bytes_ += line.size();
         lines_.push_back({ms, std::move(line)});
         while (!lines_.empty() && (bytes_ > 65536 || lines_.size() > 256 || ms - lines_.front().ms > 300000)) {

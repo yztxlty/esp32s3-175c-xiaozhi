@@ -87,6 +87,7 @@ void Client::Record(const char* module, const char* event, bool abnormal) {
     std::lock_guard<std::mutex> guard(mutex_);
     const auto now=Now();
     auto* row=cJSON_CreateObject();
+    if (!row) return;
     cJSON_AddNumberToObject(row,"schemaVersion",1);
     cJSON_AddStringToObject(row,"module",module);
     cJSON_AddStringToObject(row,"event",event);
@@ -97,7 +98,9 @@ void Client::Record(const char* module, const char* event, bool abnormal) {
     cJSON_AddNumberToObject(row,"heapFreeBytes",esp_get_free_heap_size());
     if (std::string(module)=="system" && std::string(event)!="HEALTH") cJSON_AddStringToObject(row,"resetReason",event);
     if (WifiManager::GetInstance().IsConnected()) cJSON_AddNumberToObject(row,"networkRssi",std::clamp(WifiManager::GetInstance().GetRssi(),-127,0));
-    ring_.Add(now,Json(row)+"\n"); cJSON_Delete(row);
+    auto line=Json(row); cJSON_Delete(row);
+    if (line.empty()) return;
+    ring_.Add(now,line+"\n");
     if (abnormal && automatic_.event_id.empty() && (!last_automatic_||now-last_automatic_>=300000)) {
         automatic_.event_id=boot_id_+"-"+std::to_string(sequence_);
         automatic_.sequence=sequence_; automatic_.occurred_ms=now;

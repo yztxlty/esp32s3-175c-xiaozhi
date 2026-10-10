@@ -15,6 +15,7 @@ int main() {
  Ring ring;
  ring.Add(1, "old\n"); ring.Add(300002, "new\n");
  assert(ring.Snapshot(300002) == "new\n");
+ ring.Add(300002,"\n"); assert(ring.Count()==1);
  for(int i=0;i<600;i++) ring.Add(300003+i, std::string(500,'x')+"\n");
  auto data=ring.Snapshot(301000);
  assert(data.size()<=65536 && ring.Count()<=256);
