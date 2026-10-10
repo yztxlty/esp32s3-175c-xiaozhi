@@ -8,14 +8,18 @@ def test_reset_success_requires_durable_marker_and_actual_cleanup():
     branch = app.split('} else if (strcmp(command->valuestring, "factoryReset") == 0) {', 1)[1].split('} else {', 1)[0]
     assert 'FactoryReset::Begin' in branch
     assert 'FactoryReset::Cleanup' in branch
+    assert 'FactoryReset::SaveBindingVersion' not in branch
     assert 'succeeded = true' not in branch
     assert branch.index('FactoryReset::Begin') < branch.index('FactoryReset::Cleanup')
+    assert 'succeeded = FactoryReset::Pending() && FactoryReset::Cleanup()' in branch
 
 
 def test_pending_reset_blocks_new_management_connection_and_content():
     app = (ROOT / 'main/application.cc').read_text()
     activation = app.split('void Application::ActivationTask()', 1)[1].split('void Application::CheckAssetsVersion()', 1)[0]
     assert activation.index('FactoryReset::Sync') < activation.index('InitializeManagementClient()')
+    assert activation.index('FactoryReset::Sync') < activation.index('FactoryReset::Cleanup')
+    assert 'if (!FactoryReset::Pending()) break;' in activation
     assert 'reset_in_progress' in app
 
 
@@ -38,7 +42,7 @@ def test_storage_reset_preserves_factory_partitions_and_checks_both_user_partiti
     assert 'assets' not in reset and 'factory' not in reset
 
 
-def test_actual_cpp_journal_survives_faults_and_reuses_original_generation(tmp_path):
+def test_actual_cpp_journal_survives_faults_and_reuses_original_generation(tmp_path, stale_binding=False):
     import subprocess
     import shutil
 
@@ -58,7 +62,7 @@ using nvs_handle_t = unsigned;
 constexpr int ESP_OK=0, ESP_ERR_NVS_NOT_FOUND=1, NVS_READWRITE=1, NVS_READONLY=0;
 extern std::map<std::string, std::map<std::string, std::string>> durable;
 extern std::map<unsigned, std::string> handles;
-extern bool commit_ok, cleanup_ok, display_ok, read_error;
+extern bool commit_ok, cleanup_ok, display_ok, read_error, binding_read_error, cloud_ok;
 extern std::string status, captured, fail_commit_ns;
 extern bool pairing_error, worker_stopped;
 extern int format_calls;
@@ -69,6 +73,7 @@ inline int nvs_open(const char* ns, int mode, unsigned* h) {
 }
 extern std::map<unsigned, std::map<std::string, std::string>> writes;
 inline int nvs_get_str(unsigned h,const char* key,char* value,size_t* size) {
+    if (binding_read_error && handles[h]=="reset_binding") return 2;
     auto& items=durable[handles[h]];
     if (!items.count(key)) return ESP_ERR_NVS_NOT_FOUND;
     const auto& s=items[key];
@@ -127,7 +132,7 @@ public:
     static YdpBootstrap& GetInstance() { static YdpBootstrap s; return s; }
     template<typename Callback> void ResetSync(const std::string&,const cJSON* report,Callback callback) {
         char* json=cJSON_PrintUnformatted(report); captured=json; cJSON_free(json);
-        callback(true, ActivateCredentials{status}, std::string());
+        callback(cloud_ok, ActivateCredentials{status}, std::string());
     }
 };
 }
@@ -147,7 +152,7 @@ public:
 std::map<std::string, std::map<std::string, std::string>> durable;
 std::map<unsigned, std::string> handles;
 std::map<unsigned, std::map<std::string, std::string>> writes;
-bool commit_ok=true, cleanup_ok=true, display_ok=true, read_error=false;
+bool commit_ok=true, cleanup_ok=true, display_ok=true, read_error=false, binding_read_error=false, cloud_ok=true;
 std::string status="APPLIED", captured, fail_commit_ns;
 bool pairing_error=false, worker_stopped=true;
 int format_calls=0;
@@ -164,7 +169,6 @@ int main() {
     assert(!FactoryReset::Begin("another-reset", "APP", "new-owner"));
     assert(!FactoryReset::Acknowledge("APPLIED"));
     assert(FactoryReset::Pending());
-    assert(FactoryReset::SaveBindingVersion("2026-10-11T09:08:07.006Z"));
     cleanup_ok=false;
     assert(!FactoryReset::Cleanup());
     assert(!FactoryReset::Sync("https://device.example"));
@@ -181,6 +185,7 @@ int main() {
     assert(!FactoryReset::Sync("https://device.example"));
     assert(FactoryReset::Pending());
     assert(FactoryReset::MarkNetworkCleared());
+    assert(FactoryReset::SaveBindingVersion("2026-10-11T09:08:07.006Z"));
     assert(FactoryReset::Pending());
     status="SUPERSEDED";
     commit_ok=false;
@@ -208,6 +213,8 @@ int main() {
     assert(format_calls==0);
     assert(durable["companion"]["user-setting"]=="preserve");
     assert(durable["ygsoul_reset"]["report"].find("FAILED")!=std::string::npos);
+    assert(!FactoryReset::Acknowledge("SUPERSEDED"));
+    assert(FactoryReset::Pending());
     worker_stopped=true;
     assert(FactoryReset::Cleanup());
     assert(format_calls==1);
@@ -216,7 +223,7 @@ int main() {
     assert(FactoryReset::Begin("corrupt-test", "DEVICE"));
     assert(FactoryReset::Cleanup());
     const std::string valid=durable["ygsoul_reset"]["report"];
-    for (int corruption=0; corruption<7; ++corruption) {
+    for (int corruption=0; corruption<8; ++corruption) {
         cJSON* report=cJSON_Parse(valid.c_str());
         cJSON* cleanup=cJSON_GetObjectItem(report, "cleanup");
         if (corruption==0) cJSON_ReplaceItemInObject(cleanup, "resources", cJSON_CreateBool(false));
@@ -226,6 +233,7 @@ int main() {
         if (corruption==4) cJSON_ReplaceItemInObject(report, "source", cJSON_CreateString("OTHER"));
         if (corruption==5) cJSON_ReplaceItemInObject(report, "operation", cJSON_CreateString("REBOOT"));
         if (corruption==6) cJSON_ReplaceItemInObject(report, "stage", cJSON_CreateString("OTHER"));
+        if (corruption==7) cJSON_DeleteItemFromObject(report, "bindingVersion");
         char* text=cJSON_PrintUnformatted(report);
         durable["ygsoul_reset"]["report"]=text; cJSON_free(text); cJSON_Delete(report);
         const std::string corrupt=durable["ygsoul_reset"]["report"];
@@ -234,6 +242,7 @@ int main() {
         assert(!FactoryReset::Cleanup());
         assert(!FactoryReset::Sync("https://device.example"));
         assert(!FactoryReset::Acknowledge("APPLIED"));
+        assert(!FactoryReset::Acknowledge("SUPERSEDED"));
         assert(!FactoryReset::NetworkCleared());
         assert(!FactoryReset::MarkNetworkCleared());
         assert(!FactoryReset::Begin("corrupt-test", "DEVICE"));
@@ -271,6 +280,80 @@ int main() {
     assert(!durable["ygsoul_reset"].count("network_done"));
 }
 ''')
+    if stale_binding:
+        # Follow the actual APP caller sequence, including ignored STARTED result.
+        host = tmp_path / 'host.cc'
+        scenario = r'''
+    assert(FactoryReset::SaveBindingVersion("2026-10-11T09:08:07.006Z"));
+    assert(!FactoryReset::Begin("late-old-owner-task", "APP", "2026-10-10T01:02:03.004Z"));
+    assert(!FactoryReset::Pending() && format_calls==0);
+    assert(durable["reset_binding"]["version"]=="2026-10-11T09:08:07.006Z");
+    binding_read_error=true;
+    assert(!FactoryReset::Begin("unreadable-current-binding", "APP", "2026-10-11T09:08:07.006Z"));
+    binding_read_error=false;
+    assert(FactoryReset::Begin("superseded-before-cleanup", "DEVICE"));
+    durable["wifi"]["ssid"]="new-owner-wifi";
+    durable["companion"]["user-setting"]="preserve";
+    status="SUPERSEDED";
+    commit_ok=false;
+    assert(!FactoryReset::Sync("https://device.example"));
+    assert(FactoryReset::Pending());
+    assert(durable["ygsoul_reset"]["report"].find("STARTED")!=std::string::npos);
+    commit_ok=true;
+    for (const char* marker : {"1", ""}) {
+        durable["ygsoul_reset"]["network_done"]=marker;
+        assert(!FactoryReset::Sync("https://device.example"));
+        assert(FactoryReset::Pending());
+    }
+    durable["ygsoul_reset"].erase("network_done");
+    assert(FactoryReset::Sync("https://device.example"));
+    assert(!FactoryReset::Pending());
+    assert(!FactoryReset::Cleanup());
+    assert(!FactoryReset::EraseNamespacesAndPairing());
+    assert(format_calls==0);
+    assert(durable["wifi"]["ssid"]=="new-owner-wifi");
+    assert(durable["companion"]["user-setting"]=="preserve");
+    return 0;
+'''
+        if stale_binding == 'completed':
+            scenario = r'''
+    assert(FactoryReset::SaveBindingVersion("2026-10-10T01:02:03.004Z"));
+    assert(FactoryReset::Begin("completed-old-owner-task", "DEVICE"));
+    assert(FactoryReset::Cleanup());
+    assert(FactoryReset::SaveBindingVersion("2026-10-11T09:08:07.006Z"));
+    durable["wifi"]["ssid"]="new-owner-wifi";
+    assert(!FactoryReset::EraseNamespacesAndPairing());
+    assert(!FactoryReset::MarkNetworkCleared());
+    binding_read_error=true;
+    assert(!FactoryReset::EraseNamespacesAndPairing());
+    assert(!FactoryReset::Acknowledge("SUPERSEDED"));
+    binding_read_error=false;
+    status="SUPERSEDED";
+    assert(FactoryReset::Sync("https://device.example"));
+    if (!FactoryReset::NetworkCleared()) FactoryReset::EraseNamespacesAndPairing();
+    assert(durable["wifi"]["ssid"]=="new-owner-wifi");
+    assert(!FactoryReset::Pending());
+    assert(!durable["ygsoul_reset"].count("network_done"));
+    return 0;
+'''
+        if stale_binding == 'boot':
+            scenario = r'''
+    assert(FactoryReset::SaveBindingVersion("2026-10-10T01:02:03.004Z"));
+    assert(FactoryReset::Begin("power-loss-before-cleanup", "DEVICE"));
+    assert(FactoryReset::SaveBindingVersion("2026-10-11T09:08:07.006Z"));
+    durable["wifi"]["ssid"]="new-owner-wifi";
+    durable["companion"]["user-setting"]="preserve";
+    cloud_ok=false; // Transport failure cannot authorize old cleanup.
+    assert(!FactoryReset::Sync("https://device.example"));
+    assert(!FactoryReset::Cleanup());
+    assert(!FactoryReset::EraseNamespacesAndPairing());
+    assert(format_calls==0 && FactoryReset::Pending());
+    assert(durable["wifi"]["ssid"]=="new-owner-wifi");
+    assert(durable["companion"]["user-setting"]=="preserve");
+    assert(durable["ygsoul_reset"]["report"].find("STARTED")!=std::string::npos);
+    return 0;
+'''
+        host.write_text(host.read_text().replace('int main() {', 'int main() {' + scenario, 1))
     subprocess.run([compiler.replace('++', ''), '-c', str(json_root / 'cJSON.c'), '-o', str(tmp_path / 'json.o')], check=True)
     subprocess.run([compiler, '-std=c++17', '-Wall', '-Wextra', '-Werror', '-I', str(tmp_path),
                     '-I', str(json_root), str(tmp_path / 'factory_reset.cc'), str(tmp_path / 'host.cc'),
@@ -287,6 +370,7 @@ def test_physical_settings_restore_entry_uses_device_source_and_preserves_reboot
     local = app.split('void Application::RequestFactoryReset()', 1)[1].split('void Application::RefreshVoiceSessionAfterRoleChange()', 1)[0]
     assert 'FactoryReset::Begin(reset_id, "DEVICE")' in local
     assert local.index('FactoryReset::Begin') < local.index('FactoryReset::Cleanup')
+    assert local.index('if (!FactoryReset::Pending())') < local.index('FactoryReset::Cleanup')
     assert local.index('device.offline') < local.index('CompleteFactoryResetNetwork()')
     assert '"syncStatus"' in (ROOT / 'main/protocols/ydp_bootstrap.cc').read_text()
 
@@ -307,6 +391,8 @@ def test_network_completion_requires_checked_nvs_wipe_before_marker_confirmation
     assert 'Settings' not in network
     assert network.index('if (!FactoryReset::EraseNamespacesAndPairing())') < network.index('FactoryReset::MarkNetworkCleared()')
     assert 'Reboot();\n        return;' in network
+    assert network.index('if (!FactoryReset::Pending()) return;') < network.index('EraseNamespacesAndPairing')
+    assert network.index('EraseNamespacesAndPairing') < network.index('ReplaceSsidList({}, false)')
 
 
 def test_actual_writer_lease_waits_for_exit_and_times_out_without_formatting(tmp_path):
@@ -345,3 +431,15 @@ int main() {
     compiler = shutil.which('clang++') or shutil.which('g++')
     subprocess.run([compiler, '-std=c++17', '-pthread', str(tmp_path / 'host.cc'), '-o', str(tmp_path / 'host')], check=True)
     subprocess.run([str(tmp_path / 'host')], check=True, timeout=25)
+
+
+def test_superseded_app_reset_preserves_current_binding_resources(tmp_path):
+    test_actual_cpp_journal_survives_faults_and_reuses_original_generation(tmp_path, stale_binding=True)
+
+
+def test_boot_old_journal_new_binding_and_cloud_failure_preserves_resources(tmp_path):
+    test_actual_cpp_journal_survives_faults_and_reuses_original_generation(tmp_path, stale_binding='boot')
+
+
+def test_completed_old_reset_superseded_preserves_new_binding_network(tmp_path):
+    test_actual_cpp_journal_survives_faults_and_reuses_original_generation(tmp_path, stale_binding='completed')

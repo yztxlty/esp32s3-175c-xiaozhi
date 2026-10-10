@@ -429,8 +429,9 @@ void Application::ActivationTask() {
     bootstrap.SetKeyVersion(1);
     bootstrap.SetTransport("websocket");
     while (FactoryReset::Pending()) {
-        FactoryReset::Cleanup();
-        if (FactoryReset::Sync(CONFIG_YDP_ACTIVATION_BASE_URL)) {
+        const bool synced = FactoryReset::Sync(CONFIG_YDP_ACTIVATION_BASE_URL);
+        if (!FactoryReset::Pending()) break;
+        if (FactoryReset::Cleanup() && (synced || FactoryReset::Sync(CONFIG_YDP_ACTIVATION_BASE_URL))) {
             if (FactoryReset::Pending()) CompleteFactoryResetNetwork();
             break;
         }
@@ -1097,12 +1098,11 @@ void Application::HandleCustomMessage(const cJSON* root) {
         auto version = cJSON_IsObject(params) ? cJSON_GetObjectItem(params, "bindingVersion") : nullptr;
         auto reset_id = cJSON_IsObject(params) ? cJSON_GetObjectItem(params, "resetId") : nullptr;
         const std::string id = cJSON_IsString(reset_id) ? reset_id->valuestring : request_id->valuestring;
-        succeeded = cJSON_IsString(version) && FactoryReset::SaveBindingVersion(version->valuestring) &&
-            FactoryReset::Begin(id, "APP", version->valuestring);
+        succeeded = cJSON_IsString(version) && FactoryReset::Begin(id, "APP", version->valuestring);
         if (succeeded) {
-            // STARTED is best effort; the committed local journal is the recovery source.
+            // An authenticated SUPERSEDED cancels the journal before any destructive work.
             FactoryReset::Sync(CONFIG_YDP_ACTIVATION_BASE_URL);
-            succeeded = FactoryReset::Cleanup();
+            succeeded = FactoryReset::Pending() && FactoryReset::Cleanup();
             if (!succeeded) FactoryReset::Sync(CONFIG_YDP_ACTIVATION_BASE_URL);
         }
         if (!succeeded) error_code = "factory_reset_cleanup_failed";
@@ -1236,14 +1236,16 @@ void Application::HandleCustomMessage(const cJSON* root) {
 }
 
 void Application::CompleteFactoryResetNetwork() {
-    // Clear only RAM here; checked NVS transactions below own the persisted wipe.
-    SsidManager::GetInstance().ReplaceSsidList({}, false);
-    WifiManager::GetInstance().StopStation();
+    // SUPERSEDED may have cancelled the old journal without touching the current network.
+    if (!FactoryReset::Pending()) return;
     if (!FactoryReset::EraseNamespacesAndPairing()) {
         ESP_LOGW(TAG, "Network cleanup failed; retaining reset marker for next boot");
         Reboot();
         return;
     }
+    // Only clear RAM/stop the station after the checked persistent wipe of this binding.
+    SsidManager::GetInstance().ReplaceSsidList({}, false);
+    WifiManager::GetInstance().StopStation();
     if (!FactoryReset::MarkNetworkCleared()) {
         ESP_LOGW(TAG, "Network cleared; reset marker retained for next boot");
     }
@@ -1261,6 +1263,10 @@ void Application::RequestFactoryReset() {
             return;
         }
         FactoryReset::Sync(CONFIG_YDP_ACTIVATION_BASE_URL);
+        if (!FactoryReset::Pending()) {
+            Board::GetInstance().GetDisplay()->ShowNotification("系统还原任务已失效");
+            return;
+        }
         if (!FactoryReset::Cleanup()) {
             FactoryReset::Sync(CONFIG_YDP_ACTIVATION_BASE_URL);
             Board::GetInstance().GetDisplay()->ShowNotification("系统还原失败，请重启后重试");

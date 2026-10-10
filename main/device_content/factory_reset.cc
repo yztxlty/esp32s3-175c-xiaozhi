@@ -12,6 +12,8 @@
 namespace {
 constexpr const char* kJournal = "ygsoul_reset";
 constexpr const char* kBinding = "reset_binding";
+// An attempted stop can leave the writer latched; keep its journal blocked until reboot.
+bool cleanup_attempted = false;
 
 bool Write(const char* ns, const char* key, const std::string& value) {
     nvs_handle_t handle = 0;
@@ -21,18 +23,38 @@ bool Write(const char* ns, const char* key, const std::string& value) {
     return ok;
 }
 
-std::string Read(const char* ns, const char* key) {
+bool ReadValue(const char* ns, const char* key, std::string& value, bool* present = nullptr) {
+    value.clear();
+    if (present) *present = false;
     nvs_handle_t handle = 0;
-    if (nvs_open(ns, NVS_READONLY, &handle) != ESP_OK) return {};
+    const auto opened = nvs_open(ns, NVS_READONLY, &handle);
+    if (opened == ESP_ERR_NVS_NOT_FOUND) return true;
+    if (opened != ESP_OK) return false;
     size_t size = 0;
-    std::string value;
-    if (nvs_get_str(handle, key, nullptr, &size) == ESP_OK && size > 0) {
+    const auto found = nvs_get_str(handle, key, nullptr, &size);
+    if (present) *present = found == ESP_OK;
+    bool ok = found == ESP_ERR_NVS_NOT_FOUND;
+    if (found == ESP_OK && size > 0) {
         value.resize(size);
-        if (nvs_get_str(handle, key, value.data(), &size) != ESP_OK) value.clear();
-        else value.resize(size - 1);
+        ok = nvs_get_str(handle, key, value.data(), &size) == ESP_OK;
+        if (ok) value.resize(size - 1);
+        else value.clear();
     }
     nvs_close(handle);
+    return ok;
+}
+
+std::string Read(const char* ns, const char* key) {
+    std::string value;
+    ReadValue(ns, key, value);
     return value;
+}
+
+bool MatchesCurrentBinding(const cJSON* report) {
+    std::string current_version;
+    auto* version = cJSON_GetObjectItemCaseSensitive(report, "bindingVersion");
+    return cJSON_IsString(version) && ReadValue(kBinding, "version", current_version) &&
+        !current_version.empty() && current_version == version->valuestring;
 }
 
 bool Save(cJSON* report) {
@@ -98,6 +120,9 @@ cJSON* FactoryReset::Report() {
 bool FactoryReset::Begin(const std::string& reset_id, const std::string& source,
                           const std::string& binding_version) {
     if (reset_id.empty() || reset_id.size() > 128 || (source != "APP" && source != "DEVICE")) return false;
+    std::string current_version;
+    if (!ReadValue(kBinding, "version", current_version)) return false;
+    if (!binding_version.empty() && !current_version.empty() && binding_version != current_version) return false;
     if (Pending()) {
         cJSON* existing = Report();
         auto* id = existing ? cJSON_GetObjectItem(existing, "resetId") : nullptr;
@@ -109,8 +134,9 @@ bool FactoryReset::Begin(const std::string& reset_id, const std::string& source,
         cJSON_Delete(existing);
         return same;
     }
-    const std::string version = binding_version.empty() ? Read(kBinding, "version") : binding_version;
+    const std::string version = binding_version.empty() ? current_version : binding_version;
     if (version.empty()) return false;
+    if (current_version.empty() && !SaveBindingVersion(version)) return false;
     cJSON* report = cJSON_CreateObject();
     cJSON_AddStringToObject(report, "resetId", reset_id.c_str());
     cJSON_AddStringToObject(report, "bindingVersion", version.c_str());
@@ -133,6 +159,11 @@ bool FactoryReset::Cleanup() {
         cJSON_Delete(report);
         return true;
     }
+    if (!MatchesCurrentBinding(report)) {
+        cJSON_Delete(report);
+        return false;
+    }
+    cleanup_attempted = true;
     // Pending cancels downloads; the lease covers the entire writer, including rollback/Resume.
     const bool stopped = RoleAnimationStore::GetInstance().StopForFactoryReset();
     bool resources = stopped && Board::GetInstance().GetDisplay()->PrepareFactoryReset();
@@ -163,11 +194,34 @@ bool FactoryReset::Cleanup() {
 bool FactoryReset::Acknowledge(const std::string& status) {
     if (status != "APPLIED" && status != "SUPERSEDED") return false;
     cJSON* report = Report();
-    auto* stage = report ? cJSON_GetObjectItem(report, "stage") : nullptr;
+    if (!report) return false;
+    auto* stage = cJSON_GetObjectItem(report, "stage");
     const bool completed = cJSON_IsString(stage) && std::string(stage->valuestring) == "COMPLETED";
-    cJSON_Delete(report);
-    // STARTED/FAILED APPLIED does not acknowledge completed cleanup.
-    if (!completed) return false;
+    if (completed && status == "SUPERSEDED") {
+        std::string current_version;
+        auto* original_version = cJSON_GetObjectItem(report, "bindingVersion");
+        if (!cJSON_IsString(original_version) || !original_version->valuestring[0]) {
+            cJSON_Delete(report);
+            return false;
+        }
+        const bool readable = ReadValue(kBinding, "version", current_version) && !current_version.empty();
+        const bool changed = readable && current_version != original_version->valuestring;
+        cJSON_Delete(report);
+        if (!readable) return false;
+        // Cleanup belonged to the old binding; do not claim or clear the new binding's network.
+        if (changed) return EraseUserNamespace(kJournal);
+    } else {
+        cJSON_Delete(report);
+    }
+    // A superseded unfinished task is cancelled, never claimed as completed.
+    // Its resources/network must remain intact; erase only the independent journal.
+    if (!completed) {
+        std::string network_done, sync_status;
+        bool network_present = false, sync_present = false;
+        return status == "SUPERSEDED" && !cleanup_attempted &&
+            ReadValue(kJournal, "network_done", network_done, &network_present) && !network_present &&
+            ReadValue(kJournal, "sync_status", sync_status, &sync_present) && !sync_present && EraseUserNamespace(kJournal);
+    }
     if (!Write(kJournal, "sync_status", status)) return false;
     // Keep the recovery marker through the final Wi-Fi wipe, including a power loss here.
     if (!NetworkCleared()) return true;
@@ -189,7 +243,8 @@ bool FactoryReset::NetworkCleared() {
 bool FactoryReset::EraseNamespacesAndPairing() {
     cJSON* report = Report();
     auto* stage = report ? cJSON_GetObjectItem(report, "stage") : nullptr;
-    const bool completed = cJSON_IsString(stage) && std::string(stage->valuestring) == "COMPLETED";
+    const bool completed = cJSON_IsString(stage) && std::string(stage->valuestring) == "COMPLETED" &&
+        MatchesCurrentBinding(report);
     cJSON_Delete(report);
     if (!completed) return false;
     // SsidManager stores every SSID/password and pairing receipt in the wifi namespace.
@@ -208,7 +263,8 @@ bool FactoryReset::EraseNamespacesAndPairing() {
 bool FactoryReset::MarkNetworkCleared() {
     cJSON* report = Report();
     auto* stage = report ? cJSON_GetObjectItem(report, "stage") : nullptr;
-    const bool completed = cJSON_IsString(stage) && std::string(stage->valuestring) == "COMPLETED";
+    const bool completed = cJSON_IsString(stage) && std::string(stage->valuestring) == "COMPLETED" &&
+        MatchesCurrentBinding(report);
     cJSON_Delete(report);
     if (!completed) return false;
     if (!Write(kJournal, "network_done", "1")) return false;
