@@ -1,6 +1,7 @@
 """编译设备实际缓存和gzip代码，验证边界及线上可解码的原始字节。"""
 import gzip
 import pathlib
+import re
 import subprocess
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -120,6 +121,11 @@ int main(){
  cJSON_Delete(config);
 }
 '''
+    bootstrap=(ROOT/'main/protocols/ydp_bootstrap.cc').read_text()
+    clock=re.search(r'std::stoll\(timestamp\)(?:\s*/\s*\d+)?',bootstrap).group()
+    host=host.replace('config,"binding-2",1700000000);',
+        'config,"binding-2",'+clock+');').replace('Client c;c.Initialize();',
+        'const std::string timestamp="1700000000";Client c;c.Initialize();')
     (tmp_path/'host.cc').write_text(host)
     subprocess.run(['cc','-c',str(json_root/'cJSON.c'),'-o',str(tmp_path/'json.o')],check=True)
     binary=tmp_path/'client'
