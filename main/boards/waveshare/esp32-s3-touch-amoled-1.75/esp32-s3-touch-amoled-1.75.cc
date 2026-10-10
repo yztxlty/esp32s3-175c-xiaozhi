@@ -1275,6 +1275,10 @@ private:
         lv_obj_set_style_bg_color(volume, lv_color_white(), LV_PART_KNOB);
         lv_slider_set_value(volume, Board::GetInstance().GetAudioCodec()->output_volume(), LV_ANIM_OFF);
         lv_obj_add_event_cb(volume, SliderCallback, LV_EVENT_RELEASED, this);
+        auto reset = CreateLauncherButton("长按还原系统", 143, 404, 180, 40);
+        lv_obj_add_event_cb(reset, [](lv_event_t*) {
+            Application::GetInstance().RequestFactoryReset();
+        }, LV_EVENT_LONG_PRESSED, this);
     }
 
     void RenderLauncher() {
@@ -1708,6 +1712,16 @@ public:
         if (!lock || launcher_state_.page() != YGSoulPage::kWatch) return false;
         launcher_state_.Home();
         HideLauncher();
+        return true;
+    }
+
+    bool PrepareFactoryReset() override {
+        if (music_client_) music_client_->Stop();
+        DisplayLockGuard lock(this);
+        if (!lock) return false;
+        StopMusicProgress();
+        StopGalleryAnimation();
+        StopRoleAnimation();
         return true;
     }
 

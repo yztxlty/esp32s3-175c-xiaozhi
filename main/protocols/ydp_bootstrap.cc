@@ -1,6 +1,7 @@
 #include "ydp_bootstrap.h"
 
 #include "ydp_device_auth.h"
+#include "device_content/factory_reset.h"
 
 #include <algorithm>
 #include <array>
@@ -176,8 +177,17 @@ void YdpBootstrap::Refresh(const std::string& ydp_endpoint, ActivateCallback cal
     Prove(ydp_endpoint, kPurposeRefresh, kRefreshPath, callback);
 }
 
+void YdpBootstrap::ResetSync(const std::string& ydp_endpoint, const cJSON* reset, ActivateCallback callback) {
+    auto* version = reset ? cJSON_GetObjectItem(reset, "bindingVersion") : nullptr;
+    if (!cJSON_IsString(version) || version->valuestring[0] == '\0') {
+        if (callback) callback(false, {}, "reset_binding_version_missing");
+        return;
+    }
+    Prove(ydp_endpoint, kPurposeRefresh, "/ydp/v1/device/reset-sync", callback, reset);
+}
+
 void YdpBootstrap::Prove(const std::string& ydp_endpoint, const char* purpose, const char* path,
-                         ActivateCallback callback) {
+                         ActivateCallback callback, const cJSON* reset) {
     const std::string device_id = device_id_.empty() ? CanonicalDeviceId() : device_id_;
     const std::string product_key = product_key_.empty() ? "ESP32S3" : product_key_;
     const std::string firmware_version = esp_app_get_description()->version;
@@ -237,6 +247,7 @@ void YdpBootstrap::Prove(const std::string& ydp_endpoint, const char* purpose, c
     cJSON* proof_request =
         BuildAuthObject(device_id, product_key, key_version, firmware_version, device_nonce, purpose,
                         transport, &timestamp, &challenge_value, &signature);
+    if (reset) cJSON_AddItemToObject(proof_request, "reset", cJSON_Duplicate(reset, true));
     std::string proof_payload = PrintJson(proof_request);
     cJSON_Delete(proof_request);
 
@@ -255,6 +266,19 @@ void YdpBootstrap::Prove(const std::string& ydp_endpoint, const char* purpose, c
         cJSON* item = cJSON_GetObjectItem(response_json, key);
         return cJSON_IsString(item) ? item->valuestring : "";
     };
+    if (reset) {
+        credentials.reset_status = get_string("syncStatus");
+        auto* expected_id = cJSON_GetObjectItem(reset, "resetId");
+        const bool matches = cJSON_IsString(expected_id) && get_string("resetId") == expected_id->valuestring;
+        if (!matches) {
+            cJSON_Delete(response_json);
+            if (callback) callback(false, {}, "reset_response_mismatch");
+            return;
+        }
+        cJSON_Delete(response_json);
+        if (callback) callback(true, credentials, "");
+        return;
+    }
     // MQTT voucher uses deviceNumber; websocket voucher historically used deviceId.
     credentials.device_number = get_string("deviceNumber");
     if (credentials.device_number.empty()) {
@@ -264,15 +288,23 @@ void YdpBootstrap::Prove(const std::string& ydp_endpoint, const char* purpose, c
     if (cJSON_IsNumber(expires_at))
         credentials.expires_at = DecimalWithoutLeadingZeros(static_cast<long long>(expires_at->valuedouble));
 
-    cJSON_Delete(response_json);
-
     if (credentials.device_number != device_id) {
         ESP_LOGE(kTag, "Activate response device mismatch got=%s want=%s",
                  credentials.device_number.c_str(), device_id.c_str());
+        cJSON_Delete(response_json);
         if (callback) callback(false, {}, "activation_response_invalid");
         return;
     }
 
+    auto* reset_context = cJSON_GetObjectItem(response_json, "resetContext");
+    auto* binding_version = cJSON_IsObject(reset_context) ? cJSON_GetObjectItem(reset_context, "bindingVersion") : nullptr;
+    if (cJSON_IsString(binding_version) && binding_version->valuestring[0] != '\0' &&
+        !FactoryReset::SaveBindingVersion(binding_version->valuestring)) {
+        cJSON_Delete(response_json);
+        if (callback) callback(false, {}, "reset_context_persist_failed");
+        return;
+    }
+    cJSON_Delete(response_json);
     ESP_LOGI(kTag, "Secure %s succeeded for device %s", purpose, device_id.c_str());
     if (callback) callback(true, credentials, "");
 }

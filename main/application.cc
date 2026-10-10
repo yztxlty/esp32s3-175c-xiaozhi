@@ -14,6 +14,7 @@
 #include "device_content/role_visual_store.h"
 #include "device_content/role_animation_store.h"
 #include "device_content/gallery_store.h"
+#include "device_content/factory_reset.h"
 #include "storage/content_storage.h"
 #include "watch/watch_face_store.h"
 #include "ssid_manager.h"
@@ -31,6 +32,7 @@
 #include <string>
 #include <freertos/queue.h>
 #include <esp_log.h>
+#include <esp_random.h>
 #include <esp_netif_sntp.h>
 #include <cJSON.h>
 #include <driver/gpio.h>
@@ -421,6 +423,21 @@ void Application::ActivationTask() {
         }
     }
 
+    // Resume the original reset before admitting a new management/pairing session.
+    auto& bootstrap = ygsoul::ydp::YdpBootstrap::GetInstance();
+    bootstrap.SetProductKey("ESP32S3");
+    bootstrap.SetKeyVersion(1);
+    bootstrap.SetTransport("websocket");
+    while (FactoryReset::Pending()) {
+        FactoryReset::Cleanup();
+        if (FactoryReset::Sync(CONFIG_YDP_ACTIVATION_BASE_URL)) {
+            if (FactoryReset::Pending()) CompleteFactoryResetNetwork();
+            break;
+        }
+        ESP_LOGW(TAG, "Pending factory reset has not been acknowledged; pairing blocked");
+        vTaskDelay(pdMS_TO_TICKS(30000));
+    }
+
     // The pairing gate uses only the lightweight management channel. Do not
     // initialize the voice protocol before the App receives this session receipt.
     InitializeManagementClient();
@@ -808,6 +825,7 @@ void Application::InitializeProtocol() {
 }
 
 void Application::InitializeManagementClient() {
+    if (FactoryReset::Pending()) return;
     if (management_client_ == nullptr) {
     management_client_ = std::make_unique<DeviceManagementClient>();
     management_client_->OnConnected([this]() {
@@ -854,7 +872,9 @@ void Application::HandleCustomMessage(const cJSON* root) {
     bool voice_session_refresh_required = false;
     std::string deleted_gallery_item_id;
     const char* error_code = nullptr;
-    if (strcmp(command->valuestring, "setVolume") == 0) {
+    if (FactoryReset::Pending() && strcmp(command->valuestring, "factoryReset") != 0) {
+        error_code = "reset_in_progress";
+    } else if (strcmp(command->valuestring, "setVolume") == 0) {
         auto params = cJSON_GetObjectItem(payload, "params");
         auto value = cJSON_IsObject(params) ? cJSON_GetObjectItem(params, "value") : nullptr;
         if (cJSON_IsNumber(value) && value->valueint >= 0 && value->valueint <= 100) {
@@ -1073,7 +1093,19 @@ void Application::HandleCustomMessage(const cJSON* root) {
         succeeded = true;
     } else if (strcmp(command->valuestring, "factoryReset") == 0) {
         ESP_LOGI(TAG, "Custom command factoryReset requestId=%s", request_id->valuestring);
-        succeeded = true;
+        auto params = cJSON_GetObjectItem(payload, "params");
+        auto version = cJSON_IsObject(params) ? cJSON_GetObjectItem(params, "bindingVersion") : nullptr;
+        auto reset_id = cJSON_IsObject(params) ? cJSON_GetObjectItem(params, "resetId") : nullptr;
+        const std::string id = cJSON_IsString(reset_id) ? reset_id->valuestring : request_id->valuestring;
+        succeeded = cJSON_IsString(version) && FactoryReset::SaveBindingVersion(version->valuestring) &&
+            FactoryReset::Begin(id, "APP", version->valuestring);
+        if (succeeded) {
+            // STARTED is best effort; the committed local journal is the recovery source.
+            FactoryReset::Sync(CONFIG_YDP_ACTIVATION_BASE_URL);
+            succeeded = FactoryReset::Cleanup();
+            if (!succeeded) FactoryReset::Sync(CONFIG_YDP_ACTIVATION_BASE_URL);
+        }
+        if (!succeeded) error_code = "factory_reset_cleanup_failed";
     } else {
         error_code = "unsupported_command";
     }
@@ -1110,6 +1142,9 @@ void Application::HandleCustomMessage(const cJSON* root) {
         }
         if (succeeded && strcmp(command->valuestring, "factoryReset") == 0) {
             cJSON_AddBoolToObject(reported, "factoryReset", true);
+            auto cleanup = cJSON_AddObjectToObject(reported, "cleanup");
+            cJSON_AddBoolToObject(cleanup, "resources", true);
+            cJSON_AddBoolToObject(cleanup, "settings", true);
         }
         if (succeeded && strcmp(command->valuestring, "clearStorage") == 0) {
             cJSON_AddBoolToObject(reported, "storageCleaned", true);
@@ -1194,14 +1229,48 @@ void Application::HandleCustomMessage(const cJSON* root) {
         ReportDeviceUplink("event", "device.offline");
         Schedule([this]() {
             vTaskDelay(pdMS_TO_TICKS(2500));
-            SsidManager::GetInstance().Clear();
-            Settings wifi_settings("wifi", true);
-            wifi_settings.EraseAll();
-            RoleVisualStore::GetInstance().Clear();
-            ESP_LOGI(TAG, "factoryReset wiped wifi, rebooting into config mode");
-            Reboot();
+            FactoryReset::Sync(CONFIG_YDP_ACTIVATION_BASE_URL);
+            CompleteFactoryResetNetwork();
         });
     }
+}
+
+void Application::CompleteFactoryResetNetwork() {
+    // Clear only RAM here; checked NVS transactions below own the persisted wipe.
+    SsidManager::GetInstance().ReplaceSsidList({}, false);
+    WifiManager::GetInstance().StopStation();
+    if (!FactoryReset::EraseNamespacesAndPairing()) {
+        ESP_LOGW(TAG, "Network cleanup failed; retaining reset marker for next boot");
+        Reboot();
+        return;
+    }
+    if (!FactoryReset::MarkNetworkCleared()) {
+        ESP_LOGW(TAG, "Network cleared; reset marker retained for next boot");
+    }
+    Reboot();
+}
+
+void Application::RequestFactoryReset() {
+    Schedule([this]() {
+        char reset_id[48];
+        snprintf(reset_id, sizeof(reset_id), "device-%08lx%08lx%08lx%08lx",
+                 static_cast<unsigned long>(esp_random()), static_cast<unsigned long>(esp_random()),
+                 static_cast<unsigned long>(esp_random()), static_cast<unsigned long>(esp_random()));
+        if (!FactoryReset::Begin(reset_id, "DEVICE")) {
+            Board::GetInstance().GetDisplay()->ShowNotification("系统还原无法开始，请先连接账号");
+            return;
+        }
+        FactoryReset::Sync(CONFIG_YDP_ACTIVATION_BASE_URL);
+        if (!FactoryReset::Cleanup()) {
+            FactoryReset::Sync(CONFIG_YDP_ACTIVATION_BASE_URL);
+            Board::GetInstance().GetDisplay()->ShowNotification("系统还原失败，请重启后重试");
+            return;
+        }
+        ReportDeviceUplink("event", "device.offline");
+        vTaskDelay(pdMS_TO_TICKS(2500));
+        FactoryReset::Sync(CONFIG_YDP_ACTIVATION_BASE_URL);
+        CompleteFactoryResetNetwork();
+    });
 }
 
 void Application::RefreshVoiceSessionAfterRoleChange() {

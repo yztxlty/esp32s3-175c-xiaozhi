@@ -160,6 +160,13 @@ bool ContentStorage::FormatGallery() {
     return result == ESP_OK;
 }
 
+bool ContentStorage::ResetUserContent() {
+    if (health_ != Health::Ready || wl_handle_ < 0 || gallery_wl_handle_ < 0) return false;
+    if (!FormatGallery()) return false;
+    if (esp_vfs_fat_spiflash_format_rw_wl(kMountPoint, kPartitionLabel) != ESP_OK) return false;
+    return EnsureDirectories();
+}
+
 bool ContentStorage::CanReserve(Category category, size_t bytes) const {
     return health_ == Health::Ready && CanReserve(GetStats(), category, bytes);
 }

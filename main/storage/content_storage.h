@@ -42,6 +42,7 @@ public:
 
     bool Initialize();
     bool FormatGallery();
+    bool ResetUserContent();
     Stats GetStats() const;
     bool CanReserve(Category category, size_t bytes) const;
     std::string GetPath(Category category, const std::string& file_name) const;

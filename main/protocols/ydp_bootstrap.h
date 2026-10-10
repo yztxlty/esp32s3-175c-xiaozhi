@@ -3,6 +3,8 @@
 #include <functional>
 #include <string>
 
+struct cJSON;
+
 namespace ygsoul::ydp {
 
 struct BootstrapConfig {
@@ -17,6 +19,7 @@ struct BootstrapConfig {
 struct ActivateCredentials {
     std::string device_number;
     std::string expires_at;
+    std::string reset_status;
 };
 
 class YdpBootstrap {
@@ -39,12 +42,13 @@ public:
     void Activate(const std::string& ydp_endpoint, ActivateCallback callback);
     void ProveFactory(const std::string& ydp_endpoint, ActivateCallback callback);
     void Refresh(const std::string& ydp_endpoint, ActivateCallback callback);
+    void ResetSync(const std::string& ydp_endpoint, const cJSON* reset, ActivateCallback callback);
 
 private:
     YdpBootstrap() = default;
 
     void Prove(const std::string& ydp_endpoint, const char* purpose, const char* path,
-               ActivateCallback callback);
+               ActivateCallback callback, const cJSON* reset = nullptr);
 
     std::string product_key_;
     std::string device_id_;

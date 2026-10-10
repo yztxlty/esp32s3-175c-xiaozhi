@@ -6,6 +6,8 @@
 #include "settings.h"
 #include "storage/content_storage.h"
 #include "system_info.h"
+#include "factory_reset.h"
+#include <chrono>
 
 #include <esp_log.h>
 #include <cJSON.h>
@@ -72,8 +74,9 @@ bool Download(const std::string& url, const std::string& path, const std::string
     size_t total = 0;
     bool ok = true;
     while (total < expected_bytes) {
+        if (FactoryReset::Pending()) { ok = false; break; }
         const int read = http->Read(buffer, std::min(sizeof(buffer), expected_bytes - total));
-        if (read <= 0 || fwrite(buffer, 1, read, file) != static_cast<size_t>(read)) {
+        if (FactoryReset::Pending() || read <= 0 || fwrite(buffer, 1, read, file) != static_cast<size_t>(read)) {
             ESP_LOGE(TAG, "Animation download stopped: read=%d received=%u expected=%u",
                      read, static_cast<unsigned>(total), static_cast<unsigned>(expected_bytes));
             ok = false;
@@ -141,6 +144,12 @@ std::string CanonicalManifestSha256(const cJSON* manifest) {
 RoleAnimationStore& RoleAnimationStore::GetInstance() {
     static RoleAnimationStore instance;
     return instance;
+}
+
+bool RoleAnimationStore::StopForFactoryReset() {
+    reset_requested_ = true;
+    std::unique_lock<std::timed_mutex> writer(reset_write_mutex_, std::defer_lock);
+    return writer.try_lock_for(std::chrono::seconds(15));
 }
 
 std::string RoleAnimationStore::ManifestPath(const std::string& slot) const {
@@ -264,6 +273,8 @@ bool RoleAnimationStore::SaveManifest(const std::string& slot, const cJSON* mani
 
 bool RoleAnimationStore::Apply(const cJSON* params, const std::string& request_id,
                                const std::function<void(int, const char*)>& progress) {
+    std::lock_guard<std::timed_mutex> write_lock(reset_write_mutex_);
+    if (reset_requested_.load() || FactoryReset::Pending()) return false;
     const cJSON* manifest =
         cJSON_IsObject(params) ? cJSON_GetObjectItem(params, "manifest") : nullptr;
     if (!cJSON_IsObject(manifest))
@@ -409,6 +420,7 @@ bool RoleAnimationStore::Show(const std::string& action_code) {
 }
 
 void RoleAnimationStore::Resume() {
+    if (reset_requested_.load() || FactoryReset::Pending()) return;
     const std::string visible_action = current_action_;
     current_action_.clear();
     if (!visible_action.empty() && Show(visible_action))

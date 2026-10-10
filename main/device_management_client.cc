@@ -2,6 +2,7 @@
 
 #include "board.h"
 #include "settings.h"
+#include "device_content/factory_reset.h"
 #include "system_info.h"
 
 #include <cJSON.h>
@@ -89,6 +90,10 @@ void DeviceManagementClient::Run(void* arg) {
     try {
         int retry_seconds = 2;
         while (client->running_) {
+            if (FactoryReset::Pending()) {
+                vTaskDelay(pdMS_TO_TICKS(1000));
+                continue;
+            }
             auto network = Board::GetInstance().GetNetwork();
             auto websocket = network->CreateWebSocket(2);
             websocket->SetHeader("Authorization", ("Bearer " + client->token_).c_str());

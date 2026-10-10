@@ -71,9 +71,10 @@ def test_management_commands_factory_reset_reboots_after_wiping_wifi():
     assert 'factoryReset ACK sent, wiping wifi after flush' in source
     ack_idx = source.index('cJSON_AddBoolToObject(reported, "factoryReset", true)')
     factory_schedule_idx = source.index('if (succeeded && strcmp(command->valuestring, "factoryReset") == 0)', ack_idx)
-    wipe_idx = source.index('SsidManager::GetInstance().Clear()', factory_schedule_idx)
+    wipe_idx = source.index('CompleteFactoryResetNetwork()', factory_schedule_idx)
     assert ack_idx < wipe_idx
-    reset_block = source[wipe_idx:source.index('\n}', wipe_idx)]
+    shared_idx = source.index('void Application::CompleteFactoryResetNetwork()')
+    reset_block = source[shared_idx:source.index('\n}', shared_idx)]
     assert 'Reboot();' in reset_block
     assert 'EnterWifiConfigMode();' not in reset_block
 
@@ -259,7 +260,10 @@ def test_role_visual_download_releases_gallery_decoder_and_supports_eaf():
     assert 'resource_id == "BUILTIN_FALLBACK"' in store
     assert 'SetRoleImage("")' in store
     assert 'void RoleVisualStore::Clear()' in store
-    assert application.count('RoleVisualStore::GetInstance().Clear()') == 2
+    assert application.count('RoleVisualStore::GetInstance().Clear()') == 1
+    reset = (ROOT / 'main/device_content/factory_reset.cc').read_text()
+    assert 'ResetUserContent()' in reset
+    assert 'SetRoleImage("")' in reset
     assert 'audio_service_' not in store
     assert 'SetDeviceState' not in store
 

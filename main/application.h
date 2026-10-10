@@ -106,6 +106,7 @@ public:
     void StopListening();
 
     void Reboot();
+    void RequestFactoryReset();
     void WakeWordInvoke(const std::string& wake_word);
     bool UpgradeFirmware(const std::string& url, const std::string& version = "");
     bool CanEnterSleepMode();
@@ -179,6 +180,7 @@ private:
     void InitializeManagementClient();
     void InitializeProtocol();
     void HandleCustomMessage(const struct cJSON* root);
+    void CompleteFactoryResetNetwork();
     void RefreshVoiceSessionAfterRoleChange();
     bool ReportPairingReceipt();
     void ReportDeviceUplink(const char* report_type, const char* event_type = nullptr,

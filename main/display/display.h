@@ -43,6 +43,7 @@ public:
     virtual bool SetRoleImage(const char* path, const char* format = "jpg") { return false; }
     virtual bool ValidateRoleImage(const char* path, const char* format = "jpg") { return false; }
     virtual void PrepareGalleryDownload() {}
+    virtual bool PrepareFactoryReset() { return false; }
     virtual void RefreshGallery() {}
     virtual void RefreshWatchFace() {}
     virtual void SetupUI() { 
