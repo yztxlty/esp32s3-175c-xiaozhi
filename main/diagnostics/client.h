@@ -1,6 +1,7 @@
 #pragma once
 #include "runtime.h"
 #include <mutex>
+#include <esp_timer.h>
 #include <string>
 struct cJSON;
 
@@ -24,6 +25,8 @@ private:
         unsigned attempts = 0;
         bool user = false;
     };
+    void Tick();
+    void RefreshCredentials();
     void Run();
     int Request(const Config& config, const char* method, const std::string& path,
                 const std::string& body, std::string& response, int& retry_after, bool gzip = false,
@@ -38,6 +41,9 @@ private:
     std::string binding_version_;
     uint64_t generation_ = 1;
     uint64_t sequence_ = 0, last_automatic_ = 0;
-    bool started_ = false;
+    esp_timer_handle_t timer_ = nullptr;
+    uint64_t next_poll_ = 0;
+    std::deque<std::string> finished_;
+    bool started_ = false, capturing_ = false, refreshing_ = false;
 };
 }

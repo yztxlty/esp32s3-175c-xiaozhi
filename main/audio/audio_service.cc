@@ -1,5 +1,6 @@
 #include "audio_service.h"
 #include <esp_log.h>
+#include <esp_heap_caps.h>
 #include <cstring>
 
 #define RATE_CVT_CFG(_src_rate, _dest_rate, _channel)        \
@@ -159,11 +160,21 @@ void AudioService::Start() {
 #endif
 
     /* Start the opus codec task */
+#if CONFIG_BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_AMOLED_1_75C
+    // 编解码不写Flash，保留完整24KiB栈并让出内部内存给音频DMA与资源下载。
+    xTaskCreateWithCaps([](void* arg) {
+        auto* audio_service = static_cast<AudioService*>(arg);
+        audio_service->OpusCodecTask();
+        vTaskDeleteWithCaps(nullptr);
+    }, "opus_codec", 2048 * 12, this, 2, &opus_codec_task_handle_,
+       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#else
     xTaskCreate([](void* arg) {
         AudioService* audio_service = (AudioService*)arg;
         audio_service->OpusCodecTask();
         vTaskDelete(NULL);
     }, "opus_codec", 2048 * 12, this, 2, &opus_codec_task_handle_);
+#endif
 }
 
 void AudioService::Stop() {

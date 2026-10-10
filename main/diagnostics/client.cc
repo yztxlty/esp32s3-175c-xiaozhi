@@ -78,15 +78,58 @@ void Client::Configure(const std::string& id, const std::string& endpoint, const
     auto* poll=cJSON_GetObjectItemCaseSensitive(config,"pollIntervalSeconds");
     if (cJSON_IsNumber(poll)) config_.poll_seconds=std::max(60,poll->valueint);
     ESP_LOGI("Diagnostics","Configured device=%s poll=%d",id.c_str(),config_.poll_seconds);
-    if (!started_) {
-        started_=xTaskCreate([](void* arg) { static_cast<Client*>(arg)->Run(); },"diagnostics",8192,this,1,nullptr)==pdPASS;
-        if (!started_) ESP_LOGE("Diagnostics","Task allocation failed");
+    if (!timer_) {
+        esp_timer_create_args_t args = {};
+        args.callback = [](void* arg) { static_cast<Client*>(arg)->Tick(); };
+        args.arg = this; args.dispatch_method = ESP_TIMER_TASK;
+        args.name = "diagnostics_poll"; args.skip_unhandled_events = true;
+        if (esp_timer_create(&args,&timer_)==ESP_OK) esp_timer_start_periodic(timer_,1000000);
     }
 }
+void Client::Tick() {
+    std::lock_guard<std::mutex> guard(mutex_);
+    if (started_ || config_.token.empty() || !WifiManager::GetInstance().IsConnected() ||
+        (automatic_.event_id.empty() && Now()<next_poll_)) return;
+    auto state=Application::GetInstance().GetDeviceState();
+    if (state==kDeviceStateUpgrading||state==kDeviceStateWifiConfiguring||state==kDeviceStateActivating||
+        !HasUploadMemory(heap_caps_get_free_size(MALLOC_CAP_INTERNAL),esp_get_free_heap_size())) return;
+    started_=true;
+    next_poll_=Now()+static_cast<uint64_t>(config_.poll_seconds)*1000;
+    if (xTaskCreateWithCaps([](void* arg) {
+            auto* client=static_cast<Client*>(arg);
+            client->Run();
+            { std::lock_guard<std::mutex> lock(client->mutex_);
+              client->started_=false; client->capturing_=false; client->ring_={}; }
+            vTaskDeleteWithCaps(nullptr);
+        },"diagnostics",8192,this,1,nullptr,MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)!=pdPASS) {
+        started_=false;
+        ESP_LOGE("Diagnostics","Task allocation failed");
+    }
+}
+
+void Client::RefreshCredentials() {
+    std::lock_guard<std::mutex> guard(mutex_);
+    if (refreshing_) return;
+    refreshing_=true;
+    // 认证含HTTPS及NVS写入：短时内部栈任务，不阻塞处理语音事件的主线程。
+    if (xTaskCreateWithCaps([](void* arg) {
+            auto* client=static_cast<Client*>(arg);
+            std::string endpoint;
+            { std::lock_guard<std::mutex> lock(client->mutex_); endpoint=client->config_.endpoint; }
+            if (!endpoint.empty()) ygsoul::ydp::YdpBootstrap::GetInstance().Refresh(endpoint,[](bool,const auto&,const auto&){});
+            { std::lock_guard<std::mutex> lock(client->mutex_); client->refreshing_=false; }
+            vTaskDeleteWithCaps(nullptr);
+        },"diagnostics_auth",8192,this,1,nullptr,MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)!=pdPASS) {
+        refreshing_=false;
+        ESP_LOGE("Diagnostics","Credential refresh task allocation failed");
+    }
+}
+
 void Client::Record(const char* module, const char* event, bool abnormal) {
     if (!Identifier(module)||std::string(module).size()>32||!Identifier(event)) return;
     std::lock_guard<std::mutex> guard(mutex_);
     const auto now=Now();
+    if (!capturing_ && (!abnormal || (last_automatic_ && now-last_automatic_<300000))) return;
     auto* row=cJSON_CreateObject();
     if (!row) return;
     cJSON_AddNumberToObject(row,"schemaVersion",1);
@@ -101,11 +144,12 @@ void Client::Record(const char* module, const char* event, bool abnormal) {
     if (WifiManager::GetInstance().IsConnected()) cJSON_AddNumberToObject(row,"networkRssi",std::clamp(WifiManager::GetInstance().GetRssi(),-127,0));
     auto line=Json(row); cJSON_Delete(row);
     if (line.empty()) return;
-    ring_.Add(now,line+"\n");
+    if (capturing_) ring_.Add(now,line+"\n");
     if (abnormal && automatic_.event_id.empty() && (!last_automatic_||now-last_automatic_>=300000)) {
         automatic_.event_id=boot_id_+"-"+std::to_string(sequence_);
         automatic_.sequence=sequence_; automatic_.occurred_ms=now;
-        automatic_.module=module; automatic_.error=event; automatic_.raw=ring_.Snapshot(now);
+        automatic_.module=module; automatic_.error=event; automatic_.raw=line+"\n";
+        automatic_.collect_until=now+30000; capturing_=true;
         automatic_.deadline=now+86400000; last_automatic_=now;
     }
 }
@@ -177,32 +221,39 @@ int Client::Upload(Job& job, const Config& cfg, int& retry_after) {
 }
 void Client::Run() {
     Job job;
-    std::deque<std::string> finished;
-    uint64_t poll_at=0, health_at=0, refresh_at=0, job_generation=1, status_at=0;
+    auto& finished=finished_;
+    uint64_t poll_at=0, health_at=0, refresh_at=0, job_generation=1;
     while(true) {
         vTaskDelay(pdMS_TO_TICKS(1000));
         const auto now=Now();
-        if(now>=health_at) { Record("system","HEALTH"); health_at=now+10000; }
+        if(!job.event_id.empty()&&now>=health_at) { Record("system","HEALTH"); health_at=now+10000; }
         Config cfg; { std::lock_guard<std::mutex> guard(mutex_); cfg=config_; }
         if(!job.event_id.empty() && job_generation!=cfg.generation) { job={}; poll_at=0; }
-        if(cfg.token.empty()||!WifiManager::GetInstance().IsConnected()) continue;
-        auto state=Application::GetInstance().GetDeviceState();
-        if(now>=status_at) {
-            ESP_LOGI("Diagnostics","Worker state=%d heapInternal=%u heapTotal=%u",static_cast<int>(state),heap_caps_get_free_size(MALLOC_CAP_INTERNAL),esp_get_free_heap_size());
-            status_at=now+60000;
+        if(cfg.token.empty()||!WifiManager::GetInstance().IsConnected()) {
+            if(job.event_id.empty() || now>=job.deadline) return;
+            continue;
         }
+        auto state=Application::GetInstance().GetDeviceState();
         if(state==kDeviceStateUpgrading||state==kDeviceStateWifiConfiguring||state==kDeviceStateActivating||
-           !HasUploadMemory(heap_caps_get_free_size(MALLOC_CAP_INTERNAL),esp_get_free_heap_size())) continue;
-        if(now>=cfg.renew_at && now>=refresh_at) {
-            ygsoul::ydp::YdpBootstrap::GetInstance().Refresh(cfg.endpoint,[](bool,const auto&,const auto&){});
+           !HasUploadMemory(heap_caps_get_free_size(MALLOC_CAP_INTERNAL),esp_get_free_heap_size())) {
+            if(job.event_id.empty() || now>=job.deadline) return;
+            continue;
+        }
+        if(now>=cfg.renew_at && now>=refresh_at && state==kDeviceStateIdle &&
+           heap_caps_get_free_size(MALLOC_CAP_INTERNAL)>=32768) {
+            RefreshCredentials();
             refresh_at=now+60000;
             { std::lock_guard<std::mutex> guard(mutex_); cfg=config_; }
         }
-        if(now>=cfg.valid_until) continue;
+        if(now>=cfg.valid_until) {
+            if(job.event_id.empty() || now>=job.deadline) return;
+            continue;
+        }
         if(job.event_id.empty()&&now>=poll_at) {
             std::string response; int retry=0;
             const int status=Request(cfg,"GET","/commands","",response,retry);
             poll_at=now+static_cast<uint64_t>(status==429 ? std::max(retry,300) : cfg.poll_seconds)*1000;
+            { std::lock_guard<std::mutex> guard(mutex_); next_poll_=poll_at; }
             if(status==401) { refresh_at=0; std::lock_guard<std::mutex> guard(mutex_); config_.renew_at=now; }
             auto* json=cJSON_Parse(response.c_str()); auto* data=cJSON_GetObjectItemCaseSensitive(json,"data");
             auto* items=cJSON_GetObjectItemCaseSensitive(data,"items"); auto* item=static_cast<cJSON*>(nullptr);
@@ -216,6 +267,7 @@ void Client::Run() {
                 auto* maximum=cJSON_GetObjectItemCaseSensitive(args,"maxCompressedBytes");
                 if(!cJSON_IsNumber(after)||after->valueint!=30||!cJSON_IsNumber(before)||before->valueint!=300||
                    !cJSON_IsNumber(maximum)||maximum->valuedouble<131072) continue;
+                { std::lock_guard<std::mutex> guard(mutex_); capturing_=true; }
                 Record("diagnostics","USER_CAPTURE");
                 job_generation=cfg.generation; job.user=true; job.event_id=id; job.report_id=id; job.module="diagnostics";
                 job.occurred_ms=Now(); job.collect_until=job.occurred_ms+30000; job.deadline=job.occurred_ms+86400000;
@@ -228,7 +280,8 @@ void Client::Run() {
             std::lock_guard<std::mutex> guard(mutex_);
             if(!automatic_.event_id.empty()) { job=std::move(automatic_); automatic_={}; job_generation=cfg.generation; }
         }
-        if(job.event_id.empty()||now<job.collect_until||now<job.due) continue;
+        if(job.event_id.empty()) return;
+        if(now<job.collect_until||now<job.due) continue;
         if(job.collect_until) {
             std::lock_guard<std::mutex> guard(mutex_);
             job.raw+=ring_.Snapshot(job.collect_until,job.occurred_ms+1); job.collect_until=0;
@@ -239,7 +292,7 @@ void Client::Run() {
         ESP_LOGI("Diagnostics","Report=%s HTTP=%d attempt=%u received=%d",job.report_id.c_str(),status,job.attempts+1,status==200);
         if(status==200||TerminalStatus(status)||++job.attempts>=6) {
             if(job.user) { finished.push_back(job.event_id); if(finished.size()>16) finished.pop_front(); }
-            job={}; continue;
+            job={}; return;
         }
         if(status==401) { refresh_at=0; std::lock_guard<std::mutex> guard(mutex_); config_.renew_at=Now(); }
         int delay=RetrySeconds(job.attempts-1)+esp_random()%6;

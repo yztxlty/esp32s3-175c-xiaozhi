@@ -25,7 +25,7 @@ std::unique_ptr<Tcp> EspNetwork::CreateTcp(int connect_id) {
 }
 
 std::unique_ptr<Tcp> EspNetwork::CreateSsl(int connect_id) {
-    return std::make_unique<EspSsl>(connect_id == 2 || connect_id == 3);
+    return std::make_unique<EspSsl>(connect_id == 2 || connect_id == 3 || connect_id == 4);
 }
 
 std::unique_ptr<Udp> EspNetwork::CreateUdp(int connect_id) {

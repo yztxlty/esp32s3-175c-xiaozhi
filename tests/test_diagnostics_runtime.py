@@ -52,9 +52,21 @@ def test_actual_client_authorization_freeze_confirmation_and_binding(tmp_path):
 inline long long ticks=1000000;
 inline long long esp_timer_get_time(){return ticks;}
 inline unsigned esp_random(){return 123;}
-inline unsigned esp_get_free_heap_size(){return 100000;}
-inline unsigned heap_caps_get_free_size(int){return 100000;}
-constexpr int MALLOC_CAP_INTERNAL=1;
+inline unsigned esp_get_free_heap_size(){return 2000000;}
+inline unsigned internal_free=100000;
+inline unsigned heap_caps_get_free_size(int){return internal_free;}
+constexpr int MALLOC_CAP_INTERNAL=1, MALLOC_CAP_SPIRAM=2, MALLOC_CAP_8BIT=4;
+inline int worker_caps=0;
+inline void(*worker_entry)(void*)=nullptr;
+inline void* worker_arg=nullptr;
+inline void(*refresh_entry)(void*)=nullptr;
+inline void* refresh_arg=nullptr;
+inline int refresh_caps=0;
+using esp_timer_handle_t=void*;
+struct esp_timer_create_args_t {void(*callback)(void*);void* arg;int dispatch_method;const char* name;bool skip_unhandled_events;};
+constexpr int ESP_OK=0, ESP_TIMER_TASK=0;
+inline int esp_timer_create(const esp_timer_create_args_t*,esp_timer_handle_t* handle){*handle=reinterpret_cast<void*>(1);return ESP_OK;}
+inline int esp_timer_start_periodic(esp_timer_handle_t,unsigned long long){return ESP_OK;}
 enum {ESP_RST_PANIC=4,ESP_RST_INT_WDT,ESP_RST_TASK_WDT,ESP_RST_WDT,ESP_RST_BROWNOUT=9};
 inline int esp_reset_reason(){return 1;}
 struct AppDesc{const char* version="1.0.67";};
@@ -64,8 +76,10 @@ inline int mbedtls_sha256(const unsigned char*,size_t,unsigned char* result,int)
 #define ESP_LOGE(...)
 #define pdMS_TO_TICKS(x) (x)
 constexpr int pdPASS=1;
-inline int xTaskCreate(void(*)(void*),const char*,int,void*,int,void*){return pdPASS;}
-inline void vTaskDelay(int){}
+inline int xTaskCreate(void(*)(void*),const char*,int,void*,int,void*){worker_caps=MALLOC_CAP_INTERNAL;return pdPASS;}
+inline int xTaskCreateWithCaps(void(*entry)(void*),const char* name,int,void* arg,int,void*,int caps){if(std::string(name)=="diagnostics_auth"){refresh_caps=caps;refresh_entry=entry;refresh_arg=arg;}else{worker_caps=caps;worker_entry=entry;worker_arg=arg;}return pdPASS;}
+inline void vTaskDeleteWithCaps(void*){}
+inline void vTaskDelay(int ms){ticks+=static_cast<long long>(ms)*1000;}
 struct Reply{int code;std::string body;};
 inline std::vector<Reply> replies;
 inline std::vector<std::string> paths,bodies;
@@ -74,15 +88,17 @@ struct Http {
  void SetTimeout(int){} void SetHeader(const std::string&,const std::string&){}
  void SetContent(std::string&& v){body=std::move(v);}
  bool Open(const char*,const std::string& path){paths.push_back(path);bodies.push_back(body);if(replies.empty())return false;reply=replies.front();replies.erase(replies.begin());return true;}
- int GetStatusCode(){return reply.code;} std::string GetResponseHeader(const char*){return "";}
+ int GetStatusCode(){return reply.code;} std::string GetResponseHeader(const char*){return reply.code==429 ? "900" : "";}
  int Read(char* buffer,size_t length){auto count=std::min(length,reply.body.size()-offset);memcpy(buffer,reply.body.data()+offset,count);offset+=count;return count;}
  void Close(){}
 };
 struct Network{std::unique_ptr<Http> CreateHttp(int){return std::make_unique<Http>();}};
 struct Board{static Board& GetInstance(){static Board b;return b;} Network* GetNetwork(){static Network n;return &n;}};
-struct Application{static Application& GetInstance(){static Application a;return a;} DeviceState GetDeviceState(){return kDeviceStateIdle;}};
+inline std::vector<std::function<void()>> scheduled;
+inline int refresh_calls=0;
+struct Application{static Application& GetInstance(){static Application a;return a;} DeviceState GetDeviceState(){return kDeviceStateIdle;} void Schedule(std::function<void()>&& fn){scheduled.push_back(std::move(fn));}};
 struct WifiManager{static WifiManager& GetInstance(){static WifiManager w;return w;} bool IsConnected(){return true;}int GetRssi(){return -60;}};
-namespace ygsoul::ydp { struct YdpBootstrap {static YdpBootstrap& GetInstance(){static YdpBootstrap b;return b;}template<class C>void Refresh(const std::string&,C){}}; }
+namespace ygsoul::ydp { struct YdpBootstrap {static YdpBootstrap& GetInstance(){static YdpBootstrap b;return b;}template<class C>void Refresh(const std::string&,C){++refresh_calls;}}; }
 '''
     (tmp_path/'stubs.h').write_text(common)
     for header in ['board.h','application.h','protocols/ydp_bootstrap.h','wifi_manager.h','esp_app_desc.h','esp_heap_caps.h','esp_log.h','esp_random.h','esp_system.h','esp_timer.h','mbedtls/sha256.h','freertos/FreeRTOS.h','freertos/task.h']:
@@ -100,7 +116,37 @@ int main(){
  Client c;c.Initialize();
  auto* config=cJSON_Parse("{\"enabled\":true,\"schemaVersion\":1,\"baseUrl\":\"https://test/ydp/v1/diagnostics\",\"token\":\"private-token\",\"expiresAt\":9999999999}");
  c.Configure("DEVICE-1","https://test",config,"binding-1");
- assert(c.started_&&!c.config_.token.empty());
+ assert(!c.started_&&!c.config_.token.empty());
+ assert(worker_caps==0); // 配置日志能力不能启动常驻线程。
+ c.Record("system","HEALTH");c.Record("state","idle");
+ assert(c.ring_.Count()==0); // 正常运行不创建日志缓冲。
+ c.Tick();assert(c.started_&&worker_caps==(MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
+ replies={{200,"{\"data\":{\"items\":[]}}"}};
+ worker_entry(worker_arg);
+ assert(!c.started_&&c.ring_.Count()==0);
+ worker_entry=nullptr;c.Tick();assert(!worker_entry); // 轮询间隔内不重建线程。
+ ticks+=60000000;c.Tick();internal_free=1000;
+ worker_entry(worker_arg);assert(!c.started_); // 启动后资源不足且无采集时，立即释放线程。
+ internal_free=100000;ticks+=60000000;c.Tick();
+ replies={{429,"{}"}};worker_entry(worker_arg);
+ assert(c.next_poll_>=ticks/1000+899000); // 服务端限流须跨短任务生效。
+ ticks=c.next_poll_*1000;
+ ticks+=60000000;c.Tick();assert(worker_entry);
+ replies={{200,"{\"data\":{\"items\":[{\"command\":\"diagnostics.collect\",\"requestId\":\"user-job\",\"args\":{\"reportId\":\"user-job\",\"afterSeconds\":30,\"beforeSeconds\":300,\"maxCompressedBytes\":2097152}}]}}"},
+          {200,"{\"data\":{\"reportId\":\"user-job\",\"uploadAllowed\":true}}"},
+          {200,"{}"},{200,"{\"data\":{\"evidenceStatus\":\"RECEIVED\",\"hasFile\":true}}"}};
+ worker_entry(worker_arg);
+ assert(!c.started_&&!c.capturing_&&c.ring_.Count()==0);
+ assert(c.finished_.back()=="user-job"); // 真正接收后释放采集缓存。
+ assert(paths.back().find("/reports/user-job")!=std::string::npos);
+ c.config_.renew_at=0;ticks+=60000000;c.Tick();
+ replies={{200,"{\"data\":{\"items\":[]}}"}};worker_entry(worker_arg);
+ assert(refresh_calls==0&&scheduled.empty()&&refresh_entry); // 凭证联网与NVS写入不得阻塞主线程或运行在PSRAM栈。
+ assert(refresh_caps==(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));
+ refresh_entry(refresh_arg);assert(refresh_calls==1);c.config_.renew_at=ticks/1000+100000;
+
+
+
  c.Record("network","CONNECT_TIMEOUT",true);
  Client::Job job=c.automatic_;
  assert(job.raw.find("private-token")==std::string::npos);
@@ -120,7 +166,7 @@ int main(){
  assert(c.automatic_.event_id.empty()&&c.ring_.Count()==0);
  cJSON_SetNumberValue(cJSON_GetObjectItem(config,"expiresAt"),1700003600);
  c.Configure("DEVICE-1","https://test",config,"binding-2",1700000000);
- assert(c.config_.valid_until==3601000); // 凭证时钟必须使用认证服务器时间，不受显示时区影响。
+ assert(c.config_.valid_until==ticks/1000+3600000); // 凭证时钟必须使用认证服务器时间，不受显示时区影响。
  cJSON_Delete(config);
 }
 '''
