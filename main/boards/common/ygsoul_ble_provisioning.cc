@@ -8,6 +8,7 @@
 #include "esp_bt.h"
 #include "esp_bt_main.h"
 #include "esp_gap_ble_api.h"
+#include "esp_heap_caps.h"
 #include "esp_gatts_api.h"
 #include "esp_log.h"
 #include "esp_system.h"
@@ -129,7 +130,9 @@ std::string YgSoulBleProvisioning::GetPairingSessionId() {
 
 esp_err_t YgSoulBleProvisioning::Start() {
     std::lock_guard<std::mutex> lock(provisioning_mutex_);
-    if (started_) return ESP_OK;
+    if (started_ && !bluetooth_suspended_) return ESP_OK;
+    started_ = false;
+    bluetooth_suspended_ = false;
     pairing_receipt_.Reset();
     Settings(kWifiSettingsNamespace, true).EraseKey(kWifiPairingReceiptKey);
     Settings(kLegacyPairingReceiptSettingsNamespace, true).EraseKey(kPairingReceiptKey);
@@ -179,7 +182,12 @@ esp_err_t YgSoulBleProvisioning::Start() {
 }
 
 void YgSoulBleProvisioning::EnsureAdvertising() {
-    if (!started_ || connected_ || advertising_) {
+    bool connected = false;
+    {
+        std::lock_guard<std::mutex> lock(notify_mutex_);
+        connected = connected_;
+    }
+    if (!started_ || bluetooth_suspended_ || connected || advertising_) {
         return;
     }
     const auto result = esp_ble_gap_start_advertising(&kAdvParams);
@@ -190,6 +198,7 @@ void YgSoulBleProvisioning::EnsureAdvertising() {
 
 void YgSoulBleProvisioning::Stop() {
     bool was_started = false;
+    bool was_suspended = false;
     bool restore_candidate = false;
     std::vector<SsidItem> previous_ssids;
     {
@@ -207,6 +216,8 @@ void YgSoulBleProvisioning::Stop() {
             netcfg_started_ = false;
             was_started = started_;
             started_ = false;
+            was_suspended = bluetooth_suspended_;
+            bluetooth_suspended_ = false;
         }
         if (restore_candidate) {
             WifiManager::GetInstance().StopStation();
@@ -214,12 +225,12 @@ void YgSoulBleProvisioning::Stop() {
         }
     }
     wifi_scan_.Close();
-    if (!was_started) return;
     if (wifi_connect_timeout_ != nullptr) {
         esp_timer_stop(wifi_connect_timeout_);
         esp_timer_delete(wifi_connect_timeout_);
         wifi_connect_timeout_ = nullptr;
     }
+    if (!was_started || was_suspended) return;
     { std::lock_guard<std::mutex> lock(notify_mutex_); connected_ = false; notify_enabled_ = false; }
     esp_ble_gap_stop_advertising();
     if (gatts_if_ != ESP_GATT_IF_NONE) esp_ble_gatts_stop_service(g_handles[kService]);
@@ -232,6 +243,29 @@ void YgSoulBleProvisioning::Stop() {
     connected_ = advertising_ = false;
     gatts_if_ = ESP_GATT_IF_NONE;
     g_service = nullptr;
+}
+
+void YgSoulBleProvisioning::SuspendBluetoothForWifiConnect() {
+    bluetooth_suspended_ = true;
+    wifi_scan_.Close();
+    esp_ble_gap_stop_advertising();
+    if (gatts_if_ != ESP_GATT_IF_NONE) esp_ble_gatts_stop_service(g_handles[kService]);
+    esp_bluedroid_disable();
+    esp_bluedroid_deinit();
+    esp_bt_controller_disable();
+    esp_bt_controller_deinit();
+    delete parser_;
+    parser_ = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(notify_mutex_);
+        connected_ = false;
+        notify_enabled_ = false;
+    }
+    advertising_ = false;
+    gatts_if_ = ESP_GATT_IF_NONE;
+    g_service = nullptr;
+    ESP_LOGI(kTag, "BLE suspended for WiFi; internal SRAM free=%u",
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
 }
 
 void YgSoulBleProvisioning::GattsEvent(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if,
@@ -483,6 +517,7 @@ void YgSoulBleProvisioning::HandleFrame(uint8_t command, const std::string& payl
             esp_ble_gatts_close(gatts_if, connection_id);
             vTaskDelay(pdMS_TO_TICKS(200));
         }
+        SuspendBluetoothForWifiConnect();
         std::lock_guard<std::mutex> operation_lock(wifi_operation_mutex_);
         WifiManager::GetInstance().StopStation();
         {
@@ -621,6 +656,9 @@ void YgSoulBleProvisioning::FailProvisioning(const char* code, int64_t expected_
         if (restore_candidate) {
             SsidManager::GetInstance().ReplaceSsidList(previous_ssids, false);
         }
+    }
+    if (Start() != ESP_OK) {
+        ESP_LOGE(kTag, "Failed to restart BLE provisioning after WiFi failure");
     }
     SendStatus("FAILED", code);
     // Keep BLE provisioning available for an immediate retry.

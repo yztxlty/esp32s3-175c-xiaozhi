@@ -87,6 +87,36 @@ def test_ygsoul_ble_provisioning_characteristics_are_writable_without_pairing():
     assert "event == NetworkEvent::Disconnected && waiting_for_wifi_" not in source
 
 
+def test_ensure_advertising_reads_gatt_connection_state_under_its_mutex():
+    source = read("main/boards/common/ygsoul_ble_provisioning.cc")
+    ensure = source.split("void YgSoulBleProvisioning::EnsureAdvertising()", 1)[1].split(
+        "void YgSoulBleProvisioning::Stop()", 1
+    )[0]
+    lock = "std::lock_guard<std::mutex> lock(notify_mutex_)"
+    assert lock in ensure
+    assert ensure.index(lock) < ensure.index("connected_")
+
+
+def test_wifi_provisioning_releases_ble_memory_and_restores_ble_on_failure():
+    source = read("main/boards/common/ygsoul_ble_provisioning.cc")
+    connect = source.split("Application::GetInstance().Schedule([this, ssid, password]()", 1)[1].split(
+        "void YgSoulBleProvisioning::Notify", 1
+    )[0]
+    failure = source.split("void YgSoulBleProvisioning::FailProvisioning", 1)[1]
+    suspend = source.split("void YgSoulBleProvisioning::SuspendBluetoothForWifiConnect()", 1)[1].split(
+        "void YgSoulBleProvisioning::GattsEvent", 1
+    )[0]
+    ensure = source.split("void YgSoulBleProvisioning::EnsureAdvertising()", 1)[1].split(
+        "void YgSoulBleProvisioning::Stop()", 1
+    )[0]
+    assert connect.index("SuspendBluetoothForWifiConnect()") < connect.index(
+        "WifiManager::GetInstance().StartStation()"
+    )
+    assert "started_ = false" not in suspend
+    assert "bluetooth_suspended_" in ensure
+    assert "if (Start() != ESP_OK)" in failure
+
+
 def test_ygsoul_ble_provisioning_rolls_back_failed_wifi_candidates():
     source = (ROOT / "main/boards/common/ygsoul_ble_provisioning.cc").read_text()
     ssid_manager = (ROOT / "components/78__esp-wifi-connect/include/ssid_manager.h").read_text()

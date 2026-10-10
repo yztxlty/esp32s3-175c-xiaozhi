@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <atomic>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -30,11 +31,13 @@ private:
     void HandleWrite(esp_ble_gatts_cb_param_t* param);
     void HandleFrame(uint8_t command, const std::string& payload);
     void Notify(uint8_t command, const std::string& payload);
+    void SuspendBluetoothForWifiConnect();
     void SendStatus(const char* status, const char* code = nullptr);
     void FailProvisioning(const char* code, int64_t expected_deadline_us);
     static void OnWifiConnectTimeout(void* arg);
 
     bool started_ = false;
+    std::atomic<bool> bluetooth_suspended_{false};
     bool connected_ = false;
     bool advertising_ = false;
     bool netcfg_started_ = false;
