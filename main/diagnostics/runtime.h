@@ -26,6 +26,9 @@ public:
     }
     size_t Count() const { return lines_.size(); }
 };
+inline bool HasUploadMemory(size_t internal, size_t total) {
+    return internal >= 8192 && total >= 512 * 1024;
+}
 inline int RetrySeconds(unsigned attempt) {
     constexpr int delay[] = {5, 15, 60, 300};
     return delay[std::min(attempt, 3u)];

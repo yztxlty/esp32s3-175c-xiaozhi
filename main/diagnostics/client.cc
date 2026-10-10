@@ -188,11 +188,11 @@ void Client::Run() {
         if(cfg.token.empty()||!WifiManager::GetInstance().IsConnected()) continue;
         auto state=Application::GetInstance().GetDeviceState();
         if(now>=status_at) {
-            ESP_LOGI("Diagnostics","Worker state=%d heapInternal=%u",static_cast<int>(state),heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+            ESP_LOGI("Diagnostics","Worker state=%d heapInternal=%u heapTotal=%u",static_cast<int>(state),heap_caps_get_free_size(MALLOC_CAP_INTERNAL),esp_get_free_heap_size());
             status_at=now+60000;
         }
         if(state==kDeviceStateUpgrading||state==kDeviceStateWifiConfiguring||state==kDeviceStateActivating||
-           heap_caps_get_free_size(MALLOC_CAP_INTERNAL)<40000) continue;
+           !HasUploadMemory(heap_caps_get_free_size(MALLOC_CAP_INTERNAL),esp_get_free_heap_size())) continue;
         if(now>=cfg.renew_at && now>=refresh_at) {
             ygsoul::ydp::YdpBootstrap::GetInstance().Refresh(cfg.endpoint,[](bool,const auto&,const auto&){});
             refresh_at=now+60000;

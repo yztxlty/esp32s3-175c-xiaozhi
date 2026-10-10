@@ -13,6 +13,9 @@ def test_real_runtime_window_capacity_gzip_and_retry(tmp_path):
 #include <iostream>
 int main() {
  using namespace ygsoul::diagnostics;
+ assert(HasUploadMemory(17823,2*1024*1024));
+ assert(!HasUploadMemory(7000,2*1024*1024));
+ assert(!HasUploadMemory(17823,500*1024));
  Ring ring;
  ring.Add(1, "old\n"); ring.Add(300002, "new\n");
  assert(ring.Snapshot(300002) == "new\n");
