@@ -114,7 +114,7 @@ def test_failed_set_switch_restarts_previous_animation_instead_of_leaving_screen
     source = (ROOT / "main/device_content/role_animation_store.cc").read_text()
     resume = source[source.index('void RoleAnimationStore::Resume()'):].split('\n}', 1)[0]
     assert 'current_action_.clear()' in resume
-    assert 'Show(visible_action)' in resume
+    assert 'Show(requested_action_)' in resume
 
 
 def test_animation_delivery_refuses_active_voice_before_allocating_decoder_memory():
@@ -425,3 +425,84 @@ int main() {clear(true);clear(false);}
     source.write_text(code)
     subprocess.run(['c++', '-std=c++17', str(source), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], timeout=5, check=True)
+
+
+def test_actual_action_display_priority_and_download_state(tmp_path):
+    """运行真实存储方法，验证图片回退与下载期间的状态没有覆盖实际动作。"""
+    source = (ROOT / 'main/device_content/role_animation_store.cc').read_text()
+    methods = []
+    for signature in ('bool RoleAnimationStore::Show(', 'void RoleAnimationStore::Resume(',
+                      'void RoleAnimationStore::Restore('):
+        start = source.index(signature)
+        methods.append(source[start:source.index('\n}', start) + 2])
+    host = r'''
+#include <algorithm>
+#include <cassert>
+#include <string>
+#include <vector>
+#include <mutex>
+#include <atomic>
+#include <functional>
+#define private public
+'''
+    host += f'#include "{ROOT / "main/device_content/role_animation_store.h"}"\n#undef private\n'
+    host += r'''
+#define ESP_LOGI(...) ((void)0)
+#define ESP_LOGW(...) ((void)0)
+#define ESP_LOGE(...) ((void)0)
+std::string visible;
+int calls=0;
+bool applying=false;
+class FactoryReset {public: static bool Pending() {return false;}};
+class Settings {public: Settings(const char*,bool) {} std::string GetString(const char*) {return "photo";}};
+class Display {public:
+    bool SetRoleImage(const char* path,const char* = "jpg") {
+        ++calls;
+        if(std::string(path)=="broken.eaf") {visible.clear();return false;}
+        visible=path;return true;
+    }
+};
+class Board {public: static Board& GetInstance() {static Board b;return b;}
+    Display* GetDisplay() {static Display d;return &d;}};
+class RoleVisualStore {public: static RoleVisualStore& GetInstance() {static RoleVisualStore s;return s;}
+    void LoadActive() {visible="photo.jpg";}};
+bool RoleAnimationStore::IsApplying() const {return applying;}
+'''
+    host += '\n'.join(methods)
+    host += r'''
+int main(int argc,char**) {
+    RoleAnimationStore store;
+    store.items_={{"idle","",1,"idle.eaf","",1}, {"listening","",1,"listen.eaf","",1},
+                  {"speaking","",1,"speak.eaf","",1}, {"thinking","",1,"think.eaf","",1}};
+    if(argc==1) {
+        store.Resume(); assert(visible=="idle.eaf");
+        for(const char* state : {"listening","thinking","speaking","idle"}) assert(store.Show(state));
+        assert(visible=="idle.eaf");
+        store.Show("speaking");visible="photo.jpg";store.Resume();assert(visible=="speak.eaf");
+        store.Restore();assert(visible=="idle.eaf");
+        store.Show("faint");assert(visible=="idle.eaf");
+        store.items_.clear();store.Resume();assert(visible=="photo.jpg");
+    } else if(argc==2) {
+        store.Show("idle");applying=true;
+        assert(!store.Show("speaking"));applying=false;
+        store.Resume();assert(visible=="speak.eaf");
+    } else {
+        store.Show("idle");
+        store.items_[1].path="broken.eaf";
+        store.Show("listening");assert(visible=="idle.eaf");
+    }
+}
+'''
+    program = tmp_path / 'actions.cc'
+    binary = tmp_path / 'actions'
+    program.write_text(host)
+    subprocess.run(['c++', '-std=c++17', str(program), '-o', str(binary)], check=True)
+    for args in ([], ['download'], ['broken', 'action']):
+        subprocess.run([str(binary), *args], check=True, timeout=5)
+
+
+def test_same_role_visual_commit_restores_animation_after_photo_display():
+    source = (ROOT / 'main/device_content/role_animation_store.cc').read_text()
+    clear = source.split('void RoleAnimationStore::ClearForRoleChange(', 1)[1]
+    same_role = clear.split('if (!role_id_.empty() && role_id_ == role_id) {', 1)[1].split('}', 1)[0]
+    assert 'Resume();' in same_role

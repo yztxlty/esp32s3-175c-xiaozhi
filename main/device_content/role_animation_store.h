@@ -51,6 +51,7 @@ private:
     int configuration_revision_ = 0;
     int revision_ = 0;
     std::string current_action_;
+    std::string requested_action_ = "idle";
     std::vector<Item> items_;
     mutable std::recursive_mutex state_mutex_;
     mutable std::mutex apply_mutex_;

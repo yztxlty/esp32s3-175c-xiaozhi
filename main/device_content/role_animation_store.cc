@@ -580,47 +580,56 @@ bool RoleAnimationStore::Apply(const cJSON* params, const std::string& request_i
 
 bool RoleAnimationStore::Show(const std::string& action_code) {
     std::lock_guard<std::recursive_mutex> state_lock(state_mutex_);
+    requested_action_ = action_code;
     if (IsApplying()) return false;
-    const auto item = std::find_if(items_.begin(), items_.end(), [&](const Item& value) {
-        return value.action_code == action_code;
-    });
-    if (item == items_.end())
-        return false;
-    if (current_action_ == action_code)
+    for (const auto& candidate : {action_code, std::string("idle")}) {
+        const auto item = std::find_if(items_.begin(), items_.end(), [&](const Item& value) {
+            return value.action_code == candidate;
+        });
+        if (item == items_.end()) continue;
+        if (current_action_ == candidate) return true;
+        if (!Board::GetInstance().GetDisplay()->SetRoleImage(item->path.c_str(), "eaf")) {
+            current_action_.clear();
+            ESP_LOGW(TAG, "Action display failed: requested=%s action=%s bytes=%u",
+                     action_code.c_str(), candidate.c_str(), static_cast<unsigned>(item->bytes));
+            if (candidate == "idle") break;
+            continue;
+        }
+        current_action_ = candidate;
+        ESP_LOGI(TAG, "Action displayed: requested=%s action=%s file=%s",
+                 action_code.c_str(), candidate.c_str(), item->path.c_str());
         return true;
-    if (!Board::GetInstance().GetDisplay()->SetRoleImage(item->path.c_str(), "eaf"))
-        return false;
-    current_action_ = action_code;
-    return true;
-}
-
-void RoleAnimationStore::Resume() {
-    std::lock_guard<std::recursive_mutex> state_lock(state_mutex_);
-    if (reset_requested_.load() || FactoryReset::Pending()) return;
-    if (IsApplying()) return;
-    const std::string visible_action = current_action_;
-    current_action_.clear();
-    if (!visible_action.empty() && Show(visible_action))
-        return;
-    RoleVisualStore::GetInstance().LoadActive();
-}
-
-void RoleAnimationStore::Restore() {
-    std::lock_guard<std::recursive_mutex> state_lock(state_mutex_);
-    if (current_action_.empty())
-        return;
+    }
     current_action_.clear();
     if (Settings("companion", false).GetString("active_slot").empty()) {
         Board::GetInstance().GetDisplay()->SetRoleImage("");
     } else {
         RoleVisualStore::GetInstance().LoadActive();
     }
+    return false;
+}
+
+void RoleAnimationStore::Resume() {
+    std::lock_guard<std::recursive_mutex> state_lock(state_mutex_);
+    if (reset_requested_.load() || FactoryReset::Pending()) return;
+    if (IsApplying()) return;
+    current_action_.clear();
+    Show(requested_action_);
+}
+
+void RoleAnimationStore::Restore() {
+    std::lock_guard<std::recursive_mutex> state_lock(state_mutex_);
+    current_action_.clear();
+    Show("idle");
 }
 
 void RoleAnimationStore::ClearForRoleChange(const std::string& role_id) {
     {
         std::lock_guard<std::recursive_mutex> state_lock(state_mutex_);
-        if (!role_id_.empty() && role_id_ == role_id) return;
+        if (!role_id_.empty() && role_id_ == role_id) {
+            Resume();
+            return;
+        }
     }
     {
         std::lock_guard<std::mutex> lock(apply_mutex_);
@@ -667,6 +676,7 @@ void RoleAnimationStore::Reset() {
     manifest_sha256_.clear();
     last_request_id_.clear();
     current_action_.clear();
+    requested_action_ = "idle";
     items_.clear();
     Resume();
 }
