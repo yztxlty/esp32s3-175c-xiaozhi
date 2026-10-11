@@ -2116,10 +2116,15 @@ private:
     }
 
     void HandlePwrButton() {
+#if CONFIG_BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_AMOLED_1_75C
+        // 1.75C 的 SYS_OUT 直接接 GPIO3，按下为高；该型号没有 TCA9554。
+        const bool power = gpio_get_level(PWR_BUTTON_GPIO) != 0;
+#else
         if (io_expander == NULL) return;
         uint32_t levels = 0;
         if (esp_io_expander_get_level(io_expander, PWR_BUTTON_INPUT_MASK, &levels) != ESP_OK) return;
         const bool power = (levels & PWR_BUTTON_INPUT_MASK) == 0;
+#endif
         const bool boot = gpio_get_level(BOOT_BUTTON_GPIO) == 0;
         const bool busy = Application::GetInstance().IsPhysicalInputBlocked();
         physical_buttons_.Poll(esp_timer_get_time(), boot, power, [](YGSoulButtonAction action) {
@@ -2217,6 +2222,11 @@ private:
         config.mode = GPIO_MODE_INPUT;
         config.pull_up_en = GPIO_PULLUP_ENABLE;
         ESP_ERROR_CHECK(gpio_config(&config));
+#if CONFIG_BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_AMOLED_1_75C
+        config.pin_bit_mask = 1ULL << PWR_BUTTON_GPIO;
+        config.pull_up_en = GPIO_PULLUP_DISABLE;
+        ESP_ERROR_CHECK(gpio_config(&config));
+#endif
     }
 
     void InitializeDisplay() {
@@ -2293,7 +2303,9 @@ public:
     WaveshareEsp32s3TouchAMOLED1inch75() {
         InitializePowerSaveTimer();
         InitializeCodecI2c();
+#if !CONFIG_BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_AMOLED_1_75C
         InitializeTca9554();
+#endif
         InitializeAxp2101();
         InitializePedometer();
         RefreshDynamicData();
@@ -2305,10 +2317,14 @@ public:
     }
 
     bool ArePhysicalButtonsReleased() override {
+#if CONFIG_BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_AMOLED_1_75C
+        return gpio_get_level(BOOT_BUTTON_GPIO) != 0 && gpio_get_level(PWR_BUTTON_GPIO) == 0;
+#else
         uint32_t levels = 0;
         return io_expander && gpio_get_level(BOOT_BUTTON_GPIO) != 0 &&
             esp_io_expander_get_level(io_expander, PWR_BUTTON_INPUT_MASK, &levels) == ESP_OK &&
             (levels & PWR_BUTTON_INPUT_MASK) != 0;
+#endif
     }
 
     bool IsScreenOff() const override { return screen_off_.load() || super_power_save_; }

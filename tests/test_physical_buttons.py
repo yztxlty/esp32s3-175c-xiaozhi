@@ -297,3 +297,37 @@ int main(){Board board;auto sample=[&](int64_t t,bool b,bool p){now=t;boot_down=
     cpp=tmp_path/'board.cc';cpp.write_text(code);binary=tmp_path/'board'
     subprocess.run(['c++','-std=c++17','-I',str(ROOT/'main'),str(cpp),'-o',str(binary)],check=True)
     subprocess.run([str(binary)],check=True)
+
+
+def test_175c_buttons_use_gpio_without_expander(tmp_path):
+    source=(ROOT/'main/boards/waveshare/esp32-s3-touch-amoled-1.75/esp32-s3-touch-amoled-1.75.cc').read_text()
+    method=source[source.index('    void HandlePwrButton() {'):source.index('    void InitializePwrButton() {')]
+    initialize=source[source.index('    void InitializeButtons() {'):source.index('    void InitializeDisplay() {')]
+    released=source[source.index('    bool ArePhysicalButtonsReleased() override {'):source.index('    bool IsScreenOff() const override')].replace(' override','')
+    mask=next(line for line in source.splitlines() if line.startswith('static constexpr uint32_t PWR_BUTTON_INPUT_MASK'))
+    code=r'''#include <cassert>
+#include <cstdint>
+#include <vector>
+#include "ui/ygsoul_physical_buttons.h"
+constexpr uint32_t IO_EXPANDER_PIN_NUM_4=16;
+constexpr int BOOT_BUTTON_GPIO=0,PWR_BUTTON_GPIO=3,ESP_OK=0,GPIO_MODE_INPUT=1,GPIO_PULLUP_ENABLE=1,GPIO_PULLUP_DISABLE=0;
+struct gpio_config_t{uint64_t pin_bit_mask=0;int mode=0,pull_up_en=0,pull_down_en=0;};
+std::vector<gpio_config_t> configs;int gpio_config(gpio_config_t* c){configs.push_back(*c);return ESP_OK;}
+#define ESP_ERROR_CHECK(x) assert((x)==ESP_OK)
+int64_t now=0;bool boot_down=false,power_down=false;
+int64_t esp_timer_get_time(){return now;}
+int gpio_get_level(int pin){return pin==0?!boot_down:power_down;}
+int esp_io_expander_get_level(void*,uint32_t,uint32_t*){assert(false);return -1;}
+struct Application{std::vector<YGSoulButtonAction> events;static Application& GetInstance(){static Application a;return a;}bool IsPhysicalInputBlocked(){return false;}void HandlePhysicalButton(YGSoulButtonAction a){events.push_back(a);}};
+'''+mask+r'''
+struct Board{void* io_expander=nullptr;YGSoulPhysicalButtons physical_buttons_;
+'''+method+initialize+released+r'''};
+int main(){Board board;board.InitializeButtons();assert(configs.size()==2 && configs[0].pin_bit_mask==1 && configs[0].pull_up_en==1 && configs[1].pin_bit_mask==8 && configs[1].pull_up_en==0);assert(board.ArePhysicalButtonsReleased());power_down=true;assert(!board.ArePhysicalButtonsReleased());power_down=false;boot_down=true;assert(!board.ArePhysicalButtonsReleased());boot_down=false;auto sample=[&](int64_t t,bool b,bool p){now=t;boot_down=b;power_down=p;board.HandlePwrButton();};
+ sample(0,false,false);sample(100000,true,false);sample(150000,true,false);sample(200000,false,false);sample(250000,false,false);sample(560000,false,false);
+ auto& events=Application::GetInstance().events;assert(events.size()==1 && events[0]==YGSoulButtonAction::BootClick);
+ sample(600000,false,true);sample(650000,false,true);sample(700000,false,false);sample(750000,false,false);sample(1060000,false,false);
+ assert(events.size()==2 && events[1]==YGSoulButtonAction::PowerClick);
+}'''
+    cpp=tmp_path/'gpio.cc';cpp.write_text(code);binary=tmp_path/'gpio'
+    subprocess.run(['c++','-std=c++17','-DCONFIG_BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_AMOLED_1_75C=1','-I',str(ROOT/'main'),str(cpp),'-o',str(binary)],check=True)
+    subprocess.run([str(binary)],check=True)
