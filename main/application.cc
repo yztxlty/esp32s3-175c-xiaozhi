@@ -295,6 +295,7 @@ void Application::Run() {
             Board::GetInstance().RefreshDynamicData();
             auto display = Board::GetInstance().GetDisplay();
             display->UpdateStatusBar();
+            PollMusicResume();
 
             // Print debug info every 10 seconds
             if (clock_ticks_ % 10 == 0) {
@@ -946,6 +947,33 @@ void Application::InitializeManagementClient() {
     }
 }
 
+void Application::ReportMusicResumeResult(const std::string& request_id, const char* error) {
+    auto response = cJSON_CreateObject();
+    cJSON_AddStringToObject(response, "type", "custom");
+    auto payload = cJSON_AddObjectToObject(response, "payload");
+    cJSON_AddStringToObject(payload, "requestId", request_id.c_str());
+    cJSON_AddStringToObject(payload, "status", error[0] ? "FAILED" : "SUCCEEDED");
+    if (error[0]) cJSON_AddStringToObject(payload, "errorCode", error);
+    auto body = cJSON_PrintUnformatted(response);
+    if (body && management_client_) management_client_->Send(body);
+    if (body) cJSON_free(body);
+    cJSON_Delete(response);
+}
+
+void Application::PollMusicResume() {
+    if (music_resume_request_id_.empty()) return;
+    auto display = Board::GetInstance().GetDisplay();
+    const char* result = display->ResumeMusic(music_resume_request_id_);
+    if (!result && esp_timer_get_time() - music_resume_started_at_ >= 20000000)
+        result = "music_resume_timeout";
+    if (!result) return;
+    ReportMusicResumeResult(music_resume_request_id_, result);
+    music_resume_results_.emplace_back(music_resume_request_id_, result);
+    if (music_resume_results_.size() > 16) music_resume_results_.pop_front();
+    music_resume_request_id_.clear();
+    display->CancelMusicResume();
+}
+
 void Application::HandleCustomMessage(const cJSON* root) {
     auto payload = cJSON_GetObjectItem(root, "payload");
     if (!cJSON_IsObject(payload)) {
@@ -988,6 +1016,40 @@ void Application::HandleCustomMessage(const cJSON* root) {
         else {
             succeeded = EnterVoiceStandby();
             if (!succeeded) error_code = "device_busy";
+        }
+    } else if (strcmp(command->valuestring, "openMenu") == 0 ||
+               strcmp(command->valuestring, "resumeMusic") == 0) {
+        const bool resume = strcmp(command->valuestring, "resumeMusic") == 0;
+        auto params = cJSON_GetObjectItem(payload, "params");
+        auto value = cJSON_GetObjectItem(params, resume ? "mode" : "menu");
+        auto binding = cJSON_GetObjectItem(params, "bindingVersion");
+        if (!cJSON_IsObject(params) || !cJSON_IsString(value) ||
+            cJSON_GetArraySize(params) != 1 + (binding ? 1 : 0) ||
+            (binding && (!cJSON_IsString(binding) || !binding->valuestring[0])) ||
+            (resume ? strcmp(value->valuestring, "last") != 0 :
+             (strcmp(value->valuestring, "music") != 0 && strcmp(value->valuestring, "gallery") != 0))) {
+            error_code = "invalid_params";
+        } else if (resume && music_resume_request_id_ == request_id->valuestring) {
+            return;
+        } else {
+            if (resume) {
+                for (const auto& previous : music_resume_results_) {
+                    if (previous.first == request_id->valuestring) {
+                        ReportMusicResumeResult(previous.first, previous.second.c_str());
+                        return;
+                    }
+                }
+            }
+            if (resume && !music_resume_request_id_.empty()) error_code = "music_resume_busy";
+            else if (!EnterVoiceStandby()) error_code = "device_busy";
+            else if (!board.GetDisplay()->OpenMediaMenu(resume ? "music" : value->valuestring, resume))
+                error_code = "media_menu_unavailable";
+            else if (resume) {
+                music_resume_request_id_ = request_id->valuestring;
+                music_resume_started_at_ = esp_timer_get_time();
+                PollMusicResume();
+                return;
+            } else succeeded = true;
         }
     } else if (strcmp(command->valuestring, "setVolume") == 0) {
         auto params = cJSON_GetObjectItem(payload, "params");

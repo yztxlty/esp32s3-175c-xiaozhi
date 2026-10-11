@@ -30,11 +30,15 @@ public:
     void Stop();
     bool Select(size_t index);
     bool PlaySelected();
+    // 空字符串表示实际播放成功，nullptr 表示等待，非空字符串表示失败。
+    const char* ResumeLast(const std::string& request_id);
+    void CancelResume();
     bool TogglePlayback();
     bool Seek(uint32_t position_ms);
     bool StopPlayback();
     void SetBusy(bool busy);
     std::vector<MusicTrackInfo> GetTracks() const;
+    size_t GetSelectedIndex() const;
     MusicUiState GetUiState() const { return ui_state_.load(); }
     uint32_t GetPositionMs() const { return position_ms_.load() + player_.GetPlayedMs(); }
     void OnPlaylist(std::function<void()> callback) { on_playlist_ = std::move(callback); }
@@ -55,6 +59,10 @@ private:
     std::atomic_uint32_t expected_sequence_{0};
     size_t selected_index_ = 0;
     bool connected_ = false;
+    bool playlist_received_ = false;
+    std::string resume_request_id_;
+    bool resume_sent_ = false;
+    std::atomic_uint32_t resume_epoch_{0};
     std::atomic_bool running_{false};
     std::atomic_bool busy_{false};
     std::atomic_bool availability_known_{false};

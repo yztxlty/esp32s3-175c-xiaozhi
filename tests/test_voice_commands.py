@@ -33,7 +33,7 @@ int main(){Application a;a.busy=true;assert(!a.EnterVoiceStandby());assert(a.abo
 def test_standby_accepts_real_binding_metadata_and_rejects_unrelated_parameters(tmp_path):
     source=(ROOT/'main/application.cc').read_text()
     start=source.index('        auto params',source.index('strcmp(command->valuestring, "enterStandby")'))
-    end=source.index('    } else if (strcmp(command->valuestring, "setVolume")',start)
+    end=source.index('    } else if (strcmp(command->valuestring, "openMenu")',start)
     body=source[start:end]
     cjson=ROOT.parent/'esp-idf/components/json/cJSON'
     code='''#include <cassert>

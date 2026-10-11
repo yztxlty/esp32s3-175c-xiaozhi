@@ -166,6 +166,9 @@ private:
     std::string tts_display_text_;
     std::atomic_bool refreshing_role_voice_{false};
     std::atomic_bool animation_worker_active_{false};
+    std::string music_resume_request_id_;
+    int64_t music_resume_started_at_ = 0;
+    std::deque<std::pair<std::string, std::string>> music_resume_results_;
     int clock_ticks_ = 0;
     TaskHandle_t activation_task_handle_ = nullptr;
 
@@ -194,6 +197,8 @@ private:
     void InitializeManagementClient();
     void InitializeProtocol();
     void HandleCustomMessage(const struct cJSON* root);
+    void PollMusicResume();
+    void ReportMusicResumeResult(const std::string& request_id, const char* error);
     void CompleteFactoryResetNetwork();
     void RefreshVoiceSessionAfterRoleChange();
     bool ReportPairingReceipt();

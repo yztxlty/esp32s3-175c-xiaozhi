@@ -47,6 +47,9 @@ public:
     virtual void PrepareGalleryDownload() {}
     virtual bool PrepareFactoryReset() { return false; }
     virtual void RefreshGallery() {}
+    virtual bool OpenMediaMenu(const char* menu, bool player = false) { return false; }
+    virtual const char* ResumeMusic(const std::string& request_id) { return "unsupported_command"; }
+    virtual void CancelMusicResume() {}
     virtual bool IsMusicPlayerPage() { return false; }
     virtual bool ClosePhysicalPopup() { return false; }
     virtual bool IsPhysicalMenuPage() { return false; }

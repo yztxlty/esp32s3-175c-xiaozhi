@@ -555,7 +555,12 @@ private:
                     const auto page = launcher_state_.page();
                     if (page != YGSoulPage::kMusicPlaylist && page != YGSoulPage::kMusicPlayer) return;
                     DisplayLockGuard lock(this);
-                    if (lock) RenderLauncher();
+                    if (lock) {
+                        launcher_state_.SetMusicCount(music_client_->GetTracks().size());
+                        launcher_state_.SetMusicIndex(music_client_->GetSelectedIndex());
+                        music_index_ = static_cast<uint8_t>(launcher_state_.music_index());
+                        RenderLauncher();
+                    }
                 });
             };
             music_client_->OnPlaylist(redraw);
@@ -1699,6 +1704,37 @@ public:
         ShowYGSoulBootLogo();
         CreateLauncher();
         lv_display_add_event_cb(display_, rounder_event_cb, LV_EVENT_INVALIDATE_AREA, NULL);
+    }
+
+    bool OpenMediaMenu(const char* menu, bool player = false) override {
+        const bool music = strcmp(menu, "music") == 0;
+        if (!music && strcmp(menu, "gallery") != 0) return false;
+        Board::GetInstance().WakeScreen();
+        ClosePhysicalPopup();
+        DisplayLockGuard lock(this);
+        if (!lock || !launcher_panel_ || !launcher_content_) return false;
+        launcher_state_.OpenFeature(music ? 0 : 1);
+        if (music) {
+            StartMusicClient();
+            music_client_->SetBusy(false);
+            if (player) launcher_state_.OpenMusicPlayer();
+        } else {
+            if (music_client_) music_client_->StopPlayback();
+            launcher_state_.SetGalleryCount(GalleryStore::GetInstance().Count());
+        }
+        RenderLauncher();
+        return launcher_state_.page() == (music ? (player ? YGSoulPage::kMusicPlayer
+            : YGSoulPage::kMusicPlaylist) : YGSoulPage::kGallery)
+            && !lv_obj_has_flag(launcher_panel_, LV_OBJ_FLAG_HIDDEN);
+    }
+
+    const char* ResumeMusic(const std::string& request_id) override {
+        if (!IsMusicPlayerPage()) return "music_resume_cancelled";
+        return music_client_ ? music_client_->ResumeLast(request_id) : "music_disconnected";
+    }
+
+    void CancelMusicResume() override {
+        if (music_client_) music_client_->CancelResume();
     }
 
     bool IsMusicPlayerPage() override {

@@ -306,7 +306,11 @@ void MusicPlayer::Stop() {
 
 void MusicPlayer::Pause() { paused_ = true; }
 
-void MusicPlayer::Resume() { paused_ = false; }
+void MusicPlayer::Resume() {
+    std::lock_guard<std::mutex> lock(output_mutex_);
+    playing_epoch_ = 0;
+    paused_ = false;
+}
 
 void MusicPlayer::ResetDecoder() {
     decoder_epoch_ = 0;

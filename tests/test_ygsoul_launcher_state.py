@@ -202,7 +202,7 @@ def test_voice_state_preempts_independent_music_without_ai_runtime_dependency():
 
 def test_music_network_worker_starts_after_network_stack_and_survives_launcher_navigation():
     board = (ROOT / 'main/boards/waveshare/esp32-s3-touch-amoled-1.75/esp32-s3-touch-amoled-1.75.cc').read_text()
-    setup_ui = board[board.index('virtual void SetupUI() override'):board.index('virtual void SetEmotion')]
+    setup_ui = board[board.index('virtual void SetupUI() override'):board.index('    bool OpenMediaMenu')]
     feature_callback = board[board.index('static void FeatureClickCallback'):board.index('static void BackClickCallback')]
     hide_launcher = board[board.index('void HideLauncher()'):board.index('static void GestureCallback')]
     set_emotion = board[board.index('virtual void SetEmotion'):board.index('virtual void SetChatMessage')]
