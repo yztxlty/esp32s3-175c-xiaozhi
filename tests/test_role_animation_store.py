@@ -204,23 +204,17 @@ def test_five_action_package_fits_reported_limit_and_survives_restart():
     assert 'cJSON_GetArraySize(actions) <= 5' in source
 
 
-def test_role_switch_invalidates_old_action_package_without_touching_audio_state_machine():
+def test_role_switch_retains_installed_package_in_all_role_commit_paths():
     application = (ROOT / "main/application.cc").read_text()
-    commit = application[application.index('strcmp(command->valuestring, "commitActiveRole")'):]
-    assert 'RoleAnimationStore::GetInstance().ClearForRoleChange' in commit
+    assert application.count('RoleAnimationStore::GetInstance().OnRoleChanged') == 3
     store = (ROOT / "main/device_content/role_animation_store.cc").read_text()
-    assert 'RoleVisualStore::GetInstance().LoadActive()' in store
-
-
-def test_role_switch_releases_invalidated_animation_files_for_the_next_set():
-    store = (ROOT / "main/device_content/role_animation_store.cc").read_text()
-    clear = store[store.index("void RoleAnimationStore::ClearForRoleChange"):]
-    clear = clear.split("\n}", 1)[0]
-    assert "opendir(\"/gallery\")" in clear
-    assert 'name.rfind("ra_", 0) == 0' in clear
-    assert 'name.size() > 7' in clear
-    assert 'name.substr(name.size() - 4) == ".eaf"' in clear
-    assert "role_id_.empty() || role_id_ == role_id" not in clear
+    change = store.split('void RoleAnimationStore::OnRoleChanged(', 1)[1].split('\n}', 1)[0]
+    assert 'cancel_requested_ = true' in change
+    assert 'Resume();' in change
+    assert 'items_.clear()' not in change
+    assert 'EraseKey' not in change
+    assert 'opendir' not in change
+    assert 'RoleVisualStore::GetInstance().LoadActive(false)' in store
 
 
 def test_asset_download_keeps_the_current_screen_visible_until_commit():
@@ -234,8 +228,8 @@ def test_asset_download_keeps_the_current_screen_visible_until_commit():
     assert "ReleaseLauncherTransition(launcher_state_.page() != YGSoulPage::kDesktop)" in prepare
 
 
-def test_actual_animation_writer_cannot_commit_after_role_clear_or_reset(tmp_path):
-    """实际 Apply 下载暂停时切换角色/重置，清理必须等旧写入退出。"""
+def test_actual_animation_writer_cancels_old_role_and_replaces_verified_new_role_set(tmp_path):
+    """实际 Apply 覆盖跨角色保留、取消/重置、切回套图原角色及新角色套图替换。"""
     import shutil
     compiler = shutil.which('clang++') or shutil.which('g++')
     assert compiler
@@ -244,7 +238,7 @@ def test_actual_animation_writer_cannot_commit_after_role_clear_or_reset(tmp_pat
     methods = []
     for signature in ('bool RoleAnimationStore::Apply(', 'bool RoleAnimationStore::RequestCancel(',
                       'bool RoleAnimationStore::IsApplying(', 'bool RoleAnimationStore::IsApplyingRequest(',
-                      'void RoleAnimationStore::ClearForRoleChange(', 'void RoleAnimationStore::Reset(',
+                      'void RoleAnimationStore::OnRoleChanged(', 'void RoleAnimationStore::Reset(',
                       'bool RoleAnimationStore::Show(', 'void RoleAnimationStore::Resume(',
                       'void RoleAnimationStore::Restore(', 'void RoleAnimationStore::AddReported('):
         start = source.index(signature)
@@ -275,13 +269,14 @@ def test_actual_animation_writer_cannot_commit_after_role_clear_or_reset(tmp_pat
 void vTaskDelay(int) {}
 constexpr size_t kMaxFileBytes=1024*1024, kMaxTotalBytes=5*kMaxFileBytes;
 const std::string digest(64, 'a');
+std::string active_role="old-role";
 std::promise<void> downloading, release_download;
 std::shared_future<void> release_signal=release_download.get_future().share();
 class Settings {
 public:
     Settings(const char*,bool) {}
     std::string GetString(const char* key, const std::string& fallback="") {
-        return std::string(key)=="active_role"?"old-role":fallback;
+        return std::string(key)=="active_role"?active_role:fallback;
     }
     int GetInt(const char*,int fallback) {return fallback;}
     void SetString(const char*,const std::string&) {}
@@ -294,7 +289,7 @@ class Display {public:
 };
 class RoleVisualStore {public:
     static RoleVisualStore& GetInstance() {static RoleVisualStore s;return s;}
-    bool LoadActive() {return true;}
+    bool LoadActive(bool = true) {return true;}
 };
 class Board {public:
     static Board& GetInstance() {static Board b;return b;}
@@ -335,6 +330,7 @@ int main(int argc,char**) {
     "assetVersion":1,"fileName":"idle.eaf","format":"eaf","url":"https://example.test",
     "sizeBytes":4,"width":466,"height":466,"fps":1,"playMode":"LOOP"}]})";
     cJSON* manifest=cJSON_Parse(json);
+    if(argc==5) {active_role="new-role";cJSON_SetValuestring(cJSON_GetObjectItem(manifest,"roleId"),"new-role");}
     cJSON_AddStringToObject(manifest,"manifestSha256",digest.c_str());
     cJSON_AddStringToObject(cJSON_GetArrayItem(cJSON_GetObjectItem(manifest,"actions"),0),"sha256",digest.c_str());
     bool applied=false;
@@ -350,10 +346,10 @@ int main(int argc,char**) {
     std::promise<void> cleanup_started;
     auto cleanup=std::async(std::launch::async,[&]{
         cleanup_started.set_value();
-        if(argc==1) store.ClearForRoleChange("new-role");
+        if(argc==1) store.OnRoleChanged("new-role");
         else if(argc==2) store.Reset();
         else if(argc==3) assert(store.RequestCancel("old-request"));
-        else store.ClearForRoleChange("old-role");
+        else if(argc==4) store.OnRoleChanged("old-role");
     });
     cleanup_started.get_future().wait();
     const bool cleared_during_write=cleanup.wait_for(std::chrono::milliseconds(80))==std::future_status::ready;
@@ -363,10 +359,15 @@ int main(int argc,char**) {
     cleanup.get();
     cJSON_Delete(manifest);
     assert(argc>=3 || !cleared_during_write);
-    if(argc==4) {assert(applied && failure==nullptr && store.revision_==1);return 0;}
+    if(argc==5) {
+        assert(applied && failure==nullptr && store.revision_==1);
+        assert(store.role_id_==active_role && store.items_.size()==1 && store.items_[0].asset_id=="asset");
+        assert(store.last_request_id_=="old-request");
+        return 0;
+    }
     assert(!applied && failure && std::string(failure)=="role_animation_cancelled");
     assert(store.revision_==0 && store.last_request_id_.empty());
-    assert(store.items_.size()==(argc==3?1U:0U));
+    assert(store.items_.size()==(argc==2?0U:1U));
     store.Resume();
 }
 '''
@@ -375,7 +376,7 @@ int main(int argc,char**) {
     binary = tmp_path / 'host'
     subprocess.run([compiler, '-std=c++17', '-pthread', '-I', str(json_root),
                     str(tmp_path / 'host.cc'), str(tmp_path / 'json.o'), '-o', str(binary)], check=True)
-    for scenario in ([], ['reset'], ['cancel', 'only'], ['same', 'role', 'preserve']):
+    for scenario in ([], ['reset'], ['cancel', 'only'], ['same', 'role', 'preserve'], ['new', 'role', 'set', 'replace']):
         subprocess.run([str(binary), *scenario], cwd=tmp_path, timeout=5, check=True)
 
 
@@ -465,7 +466,7 @@ class Display {public:
 class Board {public: static Board& GetInstance() {static Board b;return b;}
     Display* GetDisplay() {static Display d;return &d;}};
 class RoleVisualStore {public: static RoleVisualStore& GetInstance() {static RoleVisualStore s;return s;}
-    void LoadActive() {visible="photo.jpg";}};
+    void LoadActive(bool = true) {visible="photo.jpg";}};
 bool RoleAnimationStore::IsApplying() const {return applying;}
 '''
     host += '\n'.join(methods)
@@ -501,8 +502,183 @@ int main(int argc,char**) {
         subprocess.run([str(binary), *args], check=True, timeout=5)
 
 
-def test_same_role_visual_commit_restores_animation_after_photo_display():
-    source = (ROOT / 'main/device_content/role_animation_store.cc').read_text()
-    clear = source.split('void RoleAnimationStore::ClearForRoleChange(', 1)[1]
-    same_role = clear.split('if (!role_id_.empty() && role_id_ == role_id) {', 1)[1].split('}', 1)[0]
-    assert 'Resume();' in same_role
+def test_actual_role_image_commit_and_role_switch_keep_animation_through_restart(tmp_path):
+    """执行真实图片提交、角色切换与启动加载，图片不得抢占或清除套图。"""
+    import json
+    animation = (ROOT / 'main/device_content/role_animation_store.cc').read_text()
+    visual = (ROOT / 'main/device_content/role_visual_store.cc').read_text()
+    change_name = 'OnRoleChanged' if 'void RoleAnimationStore::OnRoleChanged(' in animation else 'ClearForRoleChange'
+    methods = []
+    signatures = ['bool RoleAnimationStore::Load(', f'void RoleAnimationStore::{change_name}(',
+                  'bool RoleAnimationStore::Show(', 'void RoleAnimationStore::Resume(',
+                  'void RoleAnimationStore::Restore(', 'bool RoleVisualStore::Commit(',
+                  'void RoleVisualStore::LoadActive(']
+    if 'bool RoleAnimationStore::HasAnimations(' in animation:
+        signatures.append('bool RoleAnimationStore::HasAnimations(')
+    for signature in signatures:
+        source = visual if 'RoleVisualStore' in signature else animation
+        start = source.index(signature)
+        methods.append(source[start:source.index('\n}', start) + 2])
+    host = r'''
+#include <algorithm>
+#include <atomic>
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+#include <dirent.h>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <string>
+#include <vector>
+#include <cJSON.h>
+#define private public
+'''
+    host += f'#include "{ROOT / "main/device_content/role_animation_store.h"}"\n'
+    host += f'#include "{ROOT / "main/device_content/role_visual_store.h"}"\n#undef private\n'
+    host += r'''
+#define ESP_LOGI(...) ((void)0)
+#define ESP_LOGW(...) ((void)0)
+#define ESP_LOGE(...) ((void)0)
+std::string visible="idle.eaf";
+int photo_draws=0,validations=0;
+bool valid_photo=true;
+std::map<std::string,std::string> strings={{"active_role","role-a"},{"active_slot","a"},
+    {"prep_slot","b"},{"prep_fmt","jpg"},{"prep_res","photo-b"},
+    {"role_res","photo-a"},{"role_anim_slot","a"}};
+std::map<std::string,int> numbers={{"cfg_rev",1},{"prep_ver",2},{"role_ver",1}};
+class Settings {public:
+    Settings(const char*,bool) {}
+    std::string GetString(const char* key,const std::string& fallback="") {
+        auto item=strings.find(key);return item==strings.end()?fallback:item->second;
+    }
+    int GetInt(const char* key,int fallback=0) {auto item=numbers.find(key);return item==numbers.end()?fallback:item->second;}
+    void SetString(const char* key,const std::string& value) {strings[key]=value;}
+    void SetInt(const char* key,int value) {numbers[key]=value;}
+    void EraseKey(const char* key) {strings.erase(key);numbers.erase(key);}
+};
+class FactoryReset {public:static bool Pending() {return false;}};
+class Display {public:
+    bool SetRoleImage(const char* path,const char* format="jpg") {
+        if(strcmp(format,"eaf")!=0) ++photo_draws;
+        visible=path;return true;
+    }
+    bool ValidateRoleImage(const char*,const char*) {++validations;return valid_photo;}
+};
+class Board {public: static Board& GetInstance() {static Board b;return b;}
+    Display* GetDisplay() {static Display d;return &d;}};
+class ContentStorage {public:
+    enum class Category {Gallery};
+    static bool IsSafeFileName(const char*) {return true;}
+    static ContentStorage& GetInstance() {static ContentStorage s;return s;}
+    std::string GetPath(Category,const std::string& name) {return name;}
+};
+RoleAnimationStore& RoleAnimationStore::GetInstance() {static RoleAnimationStore s;return s;}
+bool RoleAnimationStore::IsApplying() const {return false;}
+std::string RoleAnimationStore::ManifestPath(const std::string&) const {return "installed.json";}
+RoleVisualStore& RoleVisualStore::GetInstance() {static RoleVisualStore s;return s;}
+std::string RoleVisualStore::SlotPath(const std::string& slot,const std::string&) const {return "photo-"+slot+".jpg";}
+'''
+    host += '\n'.join(methods)
+    host += r'''
+int main() {
+    auto& store=RoleAnimationStore::GetInstance();
+    assert(store.Load());assert(store.items_.size()==5 && store.revision_==7);
+    store.Resume();assert(visible=="idle.eaf");
+    auto& visual=RoleVisualStore::GetInstance();
+    assert(visual.Commit("role-b","photo-b",2,2));
+'''
+    host += f'    store.{change_name}("role-b");\n'
+    host += r'''
+    assert(store.items_.size()==5 && store.revision_==7 && store.role_id_=="role-a");
+    assert(strings["role_anim_slot"]=="a");
+    assert(visible=="idle.eaf" && photo_draws==0 && validations==1);
+    assert(strings["active_role"]=="role-b" && strings["active_slot"]=="b");
+    visual.LoadActive();assert(photo_draws==0 && visible=="idle.eaf");
+    // 清空内存模拟重启，仍从原清单加载动图，而不是丢失套图。
+    store.items_.clear();store.current_action_.clear();
+    assert(store.Load());store.Resume();assert(visible=="idle.eaf" && photo_draws==0);
+    assert(store.Show("speaking") && visible=="speaking.eaf");
+    assert(visual.Commit("role-c","BUILTIN_FALLBACK",0,3));
+'''
+    host += f'    store.{change_name}("role-c");\n'
+    host += r'''
+    assert(photo_draws==0 && store.items_.size()==5 && visible=="speaking.eaf");
+    strings["prep_slot"]="a";strings["prep_res"]="invalid-photo";numbers["prep_ver"]=4;
+    valid_photo=false;
+    assert(!visual.Commit("role-invalid","invalid-photo",4,4));
+    assert(strings["active_role"]=="role-c" && photo_draws==0 && store.items_.size()==5);
+    valid_photo=true;
+    // 无套图时才显示刚提交的图片。
+    store.items_.clear();store.current_action_.clear();
+    strings["prep_slot"]="b";strings["prep_res"]="photo-d";numbers["prep_ver"]=4;
+    assert(visual.Commit("role-d","photo-d",4,4));
+    assert(photo_draws==1 && visible=="photo-b.jpg");
+}
+'''
+    manifest = {'roleId':'role-a','expectedConfigurationRevision':1,'revision':7,
+                'manifestSha256':'a'*64,'lastRequestId':'installed-request','actions':[]}
+    for action in ['idle','listening','speaking','thinking','faint']:
+        name = action+'.eaf'
+        (tmp_path/name).write_bytes(b'asset')
+        manifest['actions'].append({'actionCode':action,'assetId':action,'assetVersion':1,
+                                   'storedName':name,'sha256':'a'*64,'sizeBytes':5})
+    (tmp_path/'installed.json').write_text(json.dumps(manifest))
+    program=tmp_path/'role-switch.cc';program.write_text(host)
+    json_root=Path('/Users/yuezhenting/esp/esp-idf/components/json/cJSON')
+    subprocess.run(['cc','-c',str(json_root/'cJSON.c'),'-o',str(tmp_path/'json.o')],check=True)
+    binary=tmp_path/'role-switch'
+    subprocess.run(['c++','-std=c++17','-pthread','-I',str(json_root),str(program),
+                    str(tmp_path/'json.o'),'-o',str(binary)],check=True)
+    subprocess.run([str(binary)],cwd=tmp_path,check=True,timeout=5)
+
+
+def test_actual_backup_jpeg_validation_rejects_corruption_without_drawing(tmp_path):
+    """执行真机显示类的校验方法；校验图片不调用任何屏幕绘制。"""
+    board = (ROOT / 'main/boards/waveshare/esp32-s3-touch-amoled-1.75/esp32-s3-touch-amoled-1.75.cc').read_text()
+    method = board.split('    virtual bool ValidateRoleImage(', 1)[1].split('\n    virtual bool SetRoleImage(', 1)[0]
+    code = r'''
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+constexpr int MALLOC_CAP_SPIRAM=0,MALLOC_CAP_8BIT=0,ESP_OK=0,LV_OBJ_FLAG_HIDDEN=1;
+int allocations=0;
+void* heap_caps_malloc(size_t size,int) {++allocations;return malloc(size);}
+void heap_caps_free(void* ptr) {if(ptr)--allocations;free(ptr);}
+int jpeg_to_image(const uint8_t* data,size_t size,uint8_t** output,size_t*,size_t*,size_t*,size_t*) {
+    if(size!=4 || memcmp(data,"JPEG",4)!=0)return -1;
+    *output=static_cast<uint8_t*>(heap_caps_malloc(8,0));return ESP_OK;
+}
+struct LvglRawImage {LvglRawImage(void*,size_t){} void* image_dsc(){return nullptr;}};
+struct DisplayLockGuard {DisplayLockGuard(void*){} operator bool(){return true;}};
+using lv_obj_t=int;
+lv_obj_t* lv_screen_active(){return nullptr;}
+lv_obj_t* lv_eaf_create(lv_obj_t*){return nullptr;}
+void lv_obj_add_flag(lv_obj_t*,int){}
+void lv_eaf_set_src(lv_obj_t*,void*){}
+bool lv_eaf_is_loaded(lv_obj_t*){return false;}
+void lv_obj_delete(lv_obj_t*){}
+struct Display {
+    bool IsSetupUICalled(){return true;}
+'''
+    code += '    bool ValidateRoleImage('+method.replace(' override {',' {')
+    code += r'''
+};
+int main() {
+    Display display;
+    assert(display.ValidateRoleImage("valid.jpg","jpg"));assert(allocations==0);
+    assert(!display.ValidateRoleImage("broken.jpg","jpg"));assert(allocations==0);
+    assert(!display.ValidateRoleImage("missing.jpg","jpg"));
+    assert(!display.ValidateRoleImage("valid.jpg","png"));
+    assert(!display.ValidateRoleImage(nullptr,"jpg"));
+}
+'''
+    source = tmp_path/'jpeg.cc';source.write_text(code)
+    (tmp_path/'valid.jpg').write_bytes(b'JPEG')
+    (tmp_path/'broken.jpg').write_bytes(b'bad')
+    binary=tmp_path/'jpeg'
+    subprocess.run(['c++','-std=c++17',str(source),'-o',str(binary)],check=True)
+    subprocess.run([str(binary)],cwd=tmp_path,check=True,timeout=5)

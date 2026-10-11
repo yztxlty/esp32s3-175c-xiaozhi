@@ -32,7 +32,8 @@ public:
     bool Show(const std::string& action_code);
     void Resume();
     void Restore();
-    void ClearForRoleChange(const std::string& role_id);
+    bool HasAnimations() const;
+    void OnRoleChanged(const std::string& role_id);
     void Reset();
     bool StopForFactoryReset();
     void AddReported(cJSON* reported, const std::string& request_id = "") const;

@@ -12,7 +12,7 @@ public:
                  size_t expected_bytes, const std::string& format = "jpg");
     bool Commit(const std::string& role_id, const std::string& resource_id,
                 int resource_version, int configuration_revision);
-    void LoadActive();
+    void LoadActive(bool restore_animations = true);
     void Clear();
 
 private:

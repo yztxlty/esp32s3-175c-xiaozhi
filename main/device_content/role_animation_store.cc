@@ -604,7 +604,7 @@ bool RoleAnimationStore::Show(const std::string& action_code) {
     if (Settings("companion", false).GetString("active_slot").empty()) {
         Board::GetInstance().GetDisplay()->SetRoleImage("");
     } else {
-        RoleVisualStore::GetInstance().LoadActive();
+        RoleVisualStore::GetInstance().LoadActive(false);
     }
     return false;
 }
@@ -623,43 +623,22 @@ void RoleAnimationStore::Restore() {
     Show("idle");
 }
 
-void RoleAnimationStore::ClearForRoleChange(const std::string& role_id) {
-    {
-        std::lock_guard<std::recursive_mutex> state_lock(state_mutex_);
-        if (!role_id_.empty() && role_id_ == role_id) {
-            Resume();
-            return;
-        }
-    }
+bool RoleAnimationStore::HasAnimations() const {
+    std::lock_guard<std::recursive_mutex> state_lock(state_mutex_);
+    return !items_.empty();
+}
+
+void RoleAnimationStore::OnRoleChanged(const std::string& role_id) {
     {
         std::lock_guard<std::mutex> lock(apply_mutex_);
         cancel_requested_ = true;
     }
+    // 取消旧角色尚未提交的下载，保留最后成功安装的整套动图及清单。
     std::lock_guard<std::timed_mutex> write_lock(reset_write_mutex_);
     std::lock_guard<std::recursive_mutex> state_lock(state_mutex_);
-    if (!role_id_.empty() && role_id_ == role_id)
-        return;
-    DIR* directory = opendir("/gallery");
-    if (directory != nullptr) {
-        while (const auto* entry = readdir(directory)) {
-            const std::string name = entry->d_name;
-            if (name.rfind("ra_", 0) == 0 && name.size() > 7 &&
-                name.substr(name.size() - 4) == ".eaf") {
-                const auto path = ContentStorage::GetInstance().GetPath(
-                    ContentStorage::Category::Gallery, name);
-                if (!path.empty()) std::remove(path.c_str());
-            }
-        }
-        closedir(directory);
-    }
-    Settings("companion", true).EraseKey("role_anim_slot");
-    role_id_.clear();
-    revision_ = 0;
-    configuration_revision_ = 0;
-    manifest_sha256_.clear();
-    last_request_id_.clear();
-    items_.clear();
-    Restore();
+    Resume();
+    ESP_LOGI(TAG, "Role changed: retained animation revision=%d actions=%u",
+             revision_, static_cast<unsigned>(items_.size()));
 }
 
 void RoleAnimationStore::Reset() {

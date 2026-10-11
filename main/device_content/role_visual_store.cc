@@ -1,4 +1,5 @@
 #include "role_visual_store.h"
+#include "role_animation_store.h"
 
 #include "board.h"
 #include "display.h"
@@ -128,7 +129,8 @@ bool RoleVisualStore::Commit(const std::string& role_id, const std::string& reso
         return true;
     }
     if (resource_id == "BUILTIN_FALLBACK") {
-        if (!Board::GetInstance().GetDisplay()->SetRoleImage("")) {
+        if (!RoleAnimationStore::GetInstance().HasAnimations() &&
+            !Board::GetInstance().GetDisplay()->SetRoleImage("")) {
             return false;
         }
         Settings writable("companion", true);
@@ -152,9 +154,12 @@ bool RoleVisualStore::Commit(const std::string& role_id, const std::string& reso
     const std::string format = current.GetString("prep_fmt", "jpg");
     const std::string old_slot = current.GetString("active_slot");
     const std::string old_format = current.GetString("active_fmt", "jpg");
+    auto display = Board::GetInstance().GetDisplay();
     if (slot.empty() || current.GetString("prep_res") != resource_id ||
         current.GetInt("prep_ver", -1) != resource_version ||
-        !Board::GetInstance().GetDisplay()->SetRoleImage(SlotPath(slot, format).c_str(), format.c_str())) {
+        !(RoleAnimationStore::GetInstance().HasAnimations()
+              ? display->ValidateRoleImage(SlotPath(slot, format).c_str(), format.c_str())
+              : display->SetRoleImage(SlotPath(slot, format).c_str(), format.c_str()))) {
         return false;
     }
 
@@ -176,7 +181,11 @@ bool RoleVisualStore::Commit(const std::string& role_id, const std::string& reso
     return true;
 }
 
-void RoleVisualStore::LoadActive() {
+void RoleVisualStore::LoadActive(bool restore_animations) {
+    if (restore_animations && RoleAnimationStore::GetInstance().HasAnimations()) {
+        RoleAnimationStore::GetInstance().Resume();
+        return;
+    }
     Settings settings("companion", false);
     const std::string slot = settings.GetString("active_slot");
     if (!slot.empty()) {

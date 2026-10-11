@@ -1799,14 +1799,16 @@ public:
     }
 
     virtual bool ValidateRoleImage(const char* path, const char* format = "jpg") override {
-        if (path == nullptr || format == nullptr || strcmp(format, "eaf") != 0 || !IsSetupUICalled()) return false;
+        if (path == nullptr || format == nullptr || !IsSetupUICalled()) return false;
+        const bool eaf = strcmp(format, "eaf") == 0;
+        if (!eaf && strcmp(format, "jpg") != 0) return false;
         FILE* file = fopen(path, "rb");
         if (file == nullptr || fseek(file, 0, SEEK_END) != 0) {
             if (file != nullptr) fclose(file);
             return false;
         }
         const long size = ftell(file);
-        if (size <= 0 || size > 512 * 1024 || fseek(file, 0, SEEK_SET) != 0) {
+        if (size <= 0 || size > (eaf ? 512 * 1024 : 192 * 1024) || fseek(file, 0, SEEK_SET) != 0) {
             fclose(file);
             return false;
         }
@@ -1817,6 +1819,16 @@ public:
             return false;
         }
         fclose(file);
+        if (!eaf) {
+            uint8_t* decoded_data = nullptr;
+            size_t decoded_size = 0, width = 0, height = 0, stride = 0;
+            const auto result = jpeg_to_image(static_cast<const uint8_t*>(data), size,
+                &decoded_data, &decoded_size, &width, &height, &stride);
+            heap_caps_free(data);
+            const bool valid = result == ESP_OK && decoded_data != nullptr;
+            if (decoded_data != nullptr) heap_caps_free(decoded_data);
+            return valid;
+        }
         bool loaded = false;
         try {
             auto asset = std::make_unique<LvglRawImage>(data, static_cast<size_t>(size));

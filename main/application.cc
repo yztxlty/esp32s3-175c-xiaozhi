@@ -1048,7 +1048,7 @@ void Application::HandleCustomMessage(const cJSON* root) {
                 role_id->valuestring, resource_id->valuestring,
                 resource_version->valueint, revision->valueint);
             if (succeeded) {
-                RoleAnimationStore::GetInstance().ClearForRoleChange(role_id->valuestring);
+                RoleAnimationStore::GetInstance().OnRoleChanged(role_id->valuestring);
                 Settings companion("companion", true);
                 if (cJSON_IsString(voice_profile_id)) {
                     voice_session_refresh_required = companion.GetString("voice_profile") != voice_profile_id->valuestring;
@@ -1081,7 +1081,7 @@ void Application::HandleCustomMessage(const cJSON* root) {
                 role_id->valuestring, role_visual_resource_id->valuestring,
                 role_visual_version->valueint, configuration_revision->valueint);
             if (succeeded) {
-                RoleAnimationStore::GetInstance().ClearForRoleChange(role_id->valuestring);
+                RoleAnimationStore::GetInstance().OnRoleChanged(role_id->valuestring);
                 Settings companion("companion", true);
                 if (cJSON_IsString(voice_profile_id)) {
                     voice_session_refresh_required = companion.GetString("voice_profile") != voice_profile_id->valuestring;
@@ -1096,7 +1096,7 @@ void Application::HandleCustomMessage(const cJSON* root) {
             if (!succeeded) error_code = "role_commit_failed";
         } else if (cJSON_IsString(role_id) && role_id->valuestring[0] != '\0'
                 && cJSON_IsString(voice_profile_id) && voice_profile_id->valuestring[0] != '\0') {
-            RoleAnimationStore::GetInstance().ClearForRoleChange(role_id->valuestring);
+            RoleAnimationStore::GetInstance().OnRoleChanged(role_id->valuestring);
             Settings companion("companion", true);
             companion.SetString("active_role", role_id->valuestring);
             voice_session_refresh_required = companion.GetString("voice_profile") != voice_profile_id->valuestring;
