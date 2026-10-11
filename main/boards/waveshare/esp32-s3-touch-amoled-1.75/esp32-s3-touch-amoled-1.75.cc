@@ -1,4 +1,5 @@
 #include "wifi_board.h"
+#include "wifi_manager.h"
 #include "display/lcd_display.h"
 #include "display/lvgl_display/jpg/jpeg_to_image.h"
 #include "display/lvgl_display/lvgl_image.h"
@@ -46,9 +47,11 @@
 #include <sys/time.h>
 
 #define TAG "WaveshareEsp32s3TouchAMOLED1inch75"
+static constexpr int watch_px(int value) { return (value * DISPLAY_WIDTH + 180) / 360; }
 LV_FONT_DECLARE(font_awesome_30_4);
 LV_FONT_DECLARE(font_puhui_16_4);
 LV_FONT_DECLARE(font_puhui_20_4);
+LV_FONT_DECLARE(font_puhui_basic_30_4);
 extern const uint8_t default_watch_face_start[] asm("_binary_default_watch_face_jpg_start");
 extern const uint8_t default_watch_face_end[] asm("_binary_default_watch_face_jpg_end");
 
@@ -249,9 +252,11 @@ private:
     lv_timer_t* music_progress_timer_ = nullptr;
     lv_timer_t* watch_timer_ = nullptr;
     lv_obj_t* watch_time_label_ = nullptr;
+    lv_obj_t* watch_weekday_label_ = nullptr;
     lv_obj_t* watch_date_label_ = nullptr;
     lv_obj_t* watch_battery_label_ = nullptr;
-    lv_obj_t* watch_steps_label_ = nullptr;
+    lv_obj_t* watch_battery_fill_ = nullptr;
+    std::array<lv_obj_t*, 4> watch_wifi_bars_{};
     lv_obj_t* watch_hour_hand_ = nullptr;
     lv_obj_t* watch_minute_hand_ = nullptr;
     lv_obj_t* watch_second_hand_ = nullptr;
@@ -489,9 +494,11 @@ private:
             watch_timer_ = nullptr;
         }
         watch_time_label_ = nullptr;
+        watch_weekday_label_ = nullptr;
         watch_date_label_ = nullptr;
         watch_battery_label_ = nullptr;
-        watch_steps_label_ = nullptr;
+        watch_battery_fill_ = nullptr;
+        watch_wifi_bars_.fill(nullptr);
         watch_hour_hand_ = nullptr;
         watch_minute_hand_ = nullptr;
         watch_second_hand_ = nullptr;
@@ -538,10 +545,10 @@ private:
         if (!line) return;
         constexpr double kPi = 3.14159265358979323846;
         const double angle = turns * 2.0 * kPi - kPi / 2.0;
-        points[0] = {233, 233};
+        points[0] = {watch_px(180), watch_px(180)};
         points[1] = {
-            static_cast<lv_value_precise_t>(233 + std::cos(angle) * length),
-            static_cast<lv_value_precise_t>(233 + std::sin(angle) * length),
+            static_cast<lv_value_precise_t>(watch_px(180) + std::cos(angle) * length),
+            static_cast<lv_value_precise_t>(watch_px(180) + std::sin(angle) * length),
         };
         lv_line_set_points_mutable(line, points.data(), points.size());
         lv_obj_invalidate(line);
@@ -927,8 +934,8 @@ private:
     }
 
     void UpdateWatchClock() {
-        if (watch_time_label_ == nullptr || watch_date_label_ == nullptr ||
-            watch_battery_label_ == nullptr || watch_steps_label_ == nullptr) return;
+        if (!watch_time_label_ || !watch_weekday_label_ || !watch_date_label_ ||
+            !watch_battery_label_ || !watch_battery_fill_) return;
 
         timeval now{};
         if (gettimeofday(&now, nullptr) != 0) return;
@@ -937,9 +944,9 @@ private:
         if (time_valid && watch_last_hand_second_ != now.tv_sec) {
             watch_last_hand_second_ = now.tv_sec;
             const auto turns = ComputeWatchHandTurns(local);
-            UpdateWatchHand(watch_hour_hand_, watch_hour_points_, turns.hours, 92);
-            UpdateWatchHand(watch_minute_hand_, watch_minute_points_, turns.minutes, 132);
-            UpdateWatchHand(watch_second_hand_, watch_second_points_, turns.seconds, 148);
+            UpdateWatchHand(watch_hour_hand_, watch_hour_points_, turns.hours, watch_px(96));
+            UpdateWatchHand(watch_minute_hand_, watch_minute_points_, turns.minutes, watch_px(124));
+            UpdateWatchHand(watch_second_hand_, watch_second_points_, turns.seconds, watch_px(132));
         }
 
         if (watch_last_data_second_ == now.tv_sec) return;
@@ -952,22 +959,31 @@ private:
             snprintf(battery_text, sizeof(battery_text), "%d%%", battery_level);
         }
         lv_label_set_text(watch_battery_label_, battery_text);
-        uint32_t steps = 0;
-        char steps_text[20] = "-- 步";
-        if (Board::GetInstance().GetStepCount(steps)) {
-            snprintf(steps_text, sizeof(steps_text), "%lu 步", static_cast<unsigned long>(steps));
+        lv_obj_set_width(watch_battery_fill_, watch_px(battery_level * 34 / 100));
+        lv_obj_set_style_bg_color(watch_battery_fill_,
+                                  lv_color_hex(charging ? 0xF7D473 : 0x22DEED), 0);
+        auto& wifi = WifiManager::GetInstance();
+        const int rssi = wifi.IsConnected() ? wifi.GetRssi() : -127;
+        const int signal_bars = rssi >= 0 ? 0 : rssi >= -50 ? 4 : rssi >= -60 ? 3 :
+                                rssi >= -70 ? 2 : rssi >= -80 ? 1 : 0;
+        for (size_t index = 0; index < watch_wifi_bars_.size(); ++index) {
+            lv_obj_set_style_bg_opa(watch_wifi_bars_[index],
+                                    index < signal_bars ? LV_OPA_COVER : LV_OPA_30, 0);
         }
-        lv_label_set_text(watch_steps_label_, steps_text);
         if (!time_valid) {
-            lv_label_set_text(watch_time_label_, "--:--");
+            lv_label_set_text(watch_time_label_, "--:--:--");
+            lv_label_set_text(watch_weekday_label_, "---");
             lv_label_set_text(watch_date_label_, "等待网络校时");
             return;
         }
-        char time_text[6];
+        char time_text[9];
+        char weekday_text[4];
         char date_text[16];
-        std::strftime(time_text, sizeof(time_text), "%H:%M", &local);
+        std::strftime(time_text, sizeof(time_text), "%H:%M:%S", &local);
+        std::strftime(weekday_text, sizeof(weekday_text), "%a", &local);
         std::strftime(date_text, sizeof(date_text), "%Y-%m-%d", &local);
         lv_label_set_text(watch_time_label_, time_text);
+        lv_label_set_text(watch_weekday_label_, weekday_text);
         lv_label_set_text(watch_date_label_, date_text);
     }
 
@@ -990,16 +1006,73 @@ private:
             lv_image_set_scale(image, 466 * 256 / watch_face_asset_->image_dsc()->header.w);
             lv_obj_set_pos(image, 0, 0);
         }
-        watch_time_label_ = CreateWatchRegionLabel("--:--", 128, 310, 210, 56, lv_color_white());
-        lv_obj_set_style_transform_scale(watch_time_label_, 330, 0);
-        watch_date_label_ = CreateWatchRegionLabel(
-            "等待网络校时", 150, 48, 166, 46, lv_color_white(), &font_puhui_20_4);
-        watch_steps_label_ = CreateWatchRegionLabel(
-            "-- 步", 64, 98, 108, 100, lv_color_hex(0xC8F5FF), &font_puhui_20_4);
+        const auto cream = lv_color_hex(0xF4EAD8);
+        watch_time_label_ = CreateWatchRegionLabel(
+            "--:--:--", watch_px(114), watch_px(42), watch_px(132), watch_px(48),
+            cream, &font_puhui_basic_30_4);
+        lv_obj_align(watch_time_label_, LV_ALIGN_BOTTOM_MID, 0, -watch_px(4));
+        watch_weekday_label_ = lv_label_create(lv_obj_get_parent(watch_time_label_));
+        lv_label_set_text(watch_weekday_label_, "---");
+        lv_obj_set_style_text_font(watch_weekday_label_, &font_puhui_16_4, 0);
+        lv_obj_set_style_text_color(watch_weekday_label_, cream, 0);
+        lv_obj_align(watch_weekday_label_, LV_ALIGN_TOP_MID, 0, watch_px(1));
+
         watch_battery_label_ = CreateWatchRegionLabel(
-            "--%", 294, 98, 108, 100, lv_color_hex(0xC8F5FF), &font_puhui_20_4);
-        CreateWatchRegionLabel(
-            "YG Soul", 128, 358, 210, 36, lv_color_hex(0xC8F5FF), &font_puhui_20_4);
+            "--%", watch_px(32), watch_px(152), watch_px(80), watch_px(56),
+            cream, &font_puhui_basic_30_4);
+        auto battery_region = lv_obj_get_parent(watch_battery_label_);
+        lv_obj_align(watch_battery_label_, LV_ALIGN_TOP_MID, 0, watch_px(3));
+        auto battery_body = lv_obj_create(battery_region);
+        lv_obj_set_pos(battery_body, watch_px(19), watch_px(31));
+        lv_obj_set_size(battery_body, watch_px(42), watch_px(20));
+        lv_obj_set_style_radius(battery_body, watch_px(2), 0);
+        lv_obj_set_style_pad_all(battery_body, watch_px(2), 0);
+        lv_obj_set_style_bg_opa(battery_body, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(battery_body, watch_px(2), 0);
+        lv_obj_set_style_border_color(battery_body, lv_color_hex(0x22DEED), 0);
+        watch_battery_fill_ = lv_obj_create(battery_body);
+        lv_obj_set_pos(watch_battery_fill_, 0, 0);
+        lv_obj_set_size(watch_battery_fill_, 0, watch_px(12));
+        lv_obj_set_style_pad_all(watch_battery_fill_, 0, 0);
+        lv_obj_set_style_border_width(watch_battery_fill_, 0, 0);
+        lv_obj_set_style_radius(watch_battery_fill_, watch_px(1), 0);
+        lv_obj_set_style_bg_color(watch_battery_fill_, lv_color_hex(0x22DEED), 0);
+
+        auto wifi_label = CreateWatchRegionLabel(
+            "Wi-Fi", watch_px(248), watch_px(152), watch_px(80), watch_px(56),
+            cream, &font_puhui_basic_30_4);
+        auto wifi_region = lv_obj_get_parent(wifi_label);
+        lv_obj_align(wifi_label, LV_ALIGN_TOP_MID, 0, watch_px(3));
+        for (size_t index = 0; index < watch_wifi_bars_.size(); ++index) {
+            auto bar = lv_obj_create(wifi_region);
+            lv_obj_set_pos(bar, watch_px(28 + index * 8), watch_px(47 - index * 5));
+            lv_obj_set_size(bar, watch_px(5), watch_px(5 + index * 5));
+            lv_obj_set_style_radius(bar, watch_px(1), 0);
+            lv_obj_set_style_border_width(bar, 0, 0);
+            lv_obj_set_style_bg_color(bar, lv_color_hex(0x54DCE8), 0);
+            watch_wifi_bars_[index] = bar;
+        }
+
+        watch_date_label_ = CreateWatchRegionLabel(
+            "等待网络校时", watch_px(114), watch_px(270), watch_px(132), watch_px(48),
+            cream, &font_puhui_basic_30_4);
+        lv_obj_align(watch_date_label_, LV_ALIGN_TOP_MID, 0, watch_px(5));
+        auto brand = lv_label_create(lv_obj_get_parent(watch_date_label_));
+        lv_label_set_text(brand, "-- YGSoul --");
+        lv_obj_set_style_text_font(brand, &font_puhui_16_4, 0);
+        lv_obj_set_style_text_color(brand, lv_color_hex(0xDFCFB1), 0);
+        lv_obj_align(brand, LV_ALIGN_BOTTOM_MID, 0, -watch_px(2));
+
+        auto center = lv_obj_create(launcher_content_);
+        lv_obj_remove_style_all(center);
+        lv_obj_set_pos(center, watch_px(144), watch_px(144));
+        lv_obj_set_size(center, watch_px(72), watch_px(72));
+        lv_obj_set_style_radius(center, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(center, lv_color_black(), 0);
+        lv_obj_set_style_bg_opa(center, LV_OPA_70, 0);
+        lv_obj_set_style_border_width(center, watch_px(1), 0);
+        lv_obj_set_style_border_color(center, lv_color_hex(0x1BD9FF), 0);
+        lv_obj_remove_flag(center, LV_OBJ_FLAG_CLICKABLE);
         auto make_hand = [this](lv_color_t color, int width) {
             auto line = lv_line_create(launcher_content_);
             lv_obj_set_style_line_color(line, color, 0);
@@ -1007,16 +1080,17 @@ private:
             lv_obj_set_style_line_rounded(line, true, 0);
             return line;
         };
-        watch_hour_hand_ = make_hand(lv_color_white(), 10);
-        watch_minute_hand_ = make_hand(lv_color_white(), 7);
-        watch_second_hand_ = make_hand(lv_color_hex(0xFF3F69), 3);
         auto hub = lv_obj_create(launcher_content_);
-        lv_obj_set_pos(hub, 223, 223);
-        lv_obj_set_size(hub, 20, 20);
+        lv_obj_set_pos(hub, watch_px(173), watch_px(173));
+        lv_obj_set_size(hub, watch_px(14), watch_px(14));
         lv_obj_set_style_radius(hub, LV_RADIUS_CIRCLE, 0);
-        lv_obj_set_style_border_width(hub, 4, 0);
+        lv_obj_set_style_border_width(hub, watch_px(3), 0);
         lv_obj_set_style_border_color(hub, lv_color_hex(0x1BD9FF), 0);
         lv_obj_set_style_bg_color(hub, lv_color_hex(0x10131A), 0);
+        lv_obj_remove_flag(hub, LV_OBJ_FLAG_CLICKABLE);
+        watch_hour_hand_ = make_hand(cream, watch_px(7));
+        watch_minute_hand_ = make_hand(cream, watch_px(5));
+        watch_second_hand_ = make_hand(lv_color_hex(0x54DCE8), watch_px(2));
         UpdateWatchClock();
         watch_timer_ = lv_timer_create(WatchTimerCallback, 50, this);
     }

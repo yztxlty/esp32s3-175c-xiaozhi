@@ -46,15 +46,25 @@ def test_watch_hands_step_once_at_each_absolute_second_boundary():
 def test_watch_has_centered_dynamic_data_and_no_ai_click_target():
     source = BOARD.read_text()
     watch = source[source.index("void UpdateWatchClock()") : source.index("lv_obj_t* CreateCover")]
-    assert "GetStepCount" in watch
-    assert '"-- 步"' in watch
-    assert '"YG Soul"' in watch
-    assert '"等待网络校时", 150, 48, 166, 46' in watch
-    assert '"-- 步", 64, 98, 108, 100' in watch
-    assert '"--%", 294, 98, 108, 100' in watch
-    assert '"--:--", 128, 310, 210, 56' in watch
-    assert '"YG Soul", 128, 358, 210, 36' in watch
-    assert watch.index('"--:--", 128, 310, 210, 56') < watch.index('"YG Soul", 128, 358, 210, 36')
+    assert '"--:--:--"' in watch
+    assert '"%H:%M:%S"' in watch
+    assert '"%a"' in watch
+    assert '"%Y-%m-%d"' in watch
+    assert '"-- YGSoul --"' in watch
+    assert "WifiManager::GetInstance()" in watch and "wifi.GetRssi()" in watch
+    assert "GetBatteryLevel" in watch
+    assert "GetStepCount" not in watch
+    assert "watch_px(114), watch_px(42), watch_px(132), watch_px(48)" in watch
+    assert "watch_px(32), watch_px(152), watch_px(80), watch_px(56)" in watch
+    assert "watch_px(248), watch_px(152), watch_px(80), watch_px(56)" in watch
+    assert "watch_px(114), watch_px(270), watch_px(132), watch_px(48)" in watch
+    assert "lv_obj_set_pos(center, watch_px(144), watch_px(144))" in watch
+    assert "lv_obj_set_size(center, watch_px(72), watch_px(72))" in watch
+    assert "&font_puhui_basic_30_4" in watch
+    assert "&font_puhui_16_4" in watch
+    assert watch.index('watch_hour_hand_ = make_hand') > watch.index('"-- YGSoul --"')
+    assert 'UpdateWatchHand(watch_hour_hand_, watch_hour_points_, turns.hours, watch_px(96))' in watch
+    assert 'UpdateWatchHand(watch_minute_hand_, watch_minute_points_, turns.minutes, watch_px(124))' in watch
     assert "CreateWatchRegionLabel" in watch
     assert "WatchChatClickCallback" not in source
     assert "FONT_AWESOME_MICROCHIP_AI" not in watch
