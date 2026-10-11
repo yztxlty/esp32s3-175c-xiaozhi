@@ -52,7 +52,7 @@ LV_FONT_DECLARE(font_puhui_20_4);
 extern const uint8_t default_watch_face_start[] asm("_binary_default_watch_face_jpg_start");
 extern const uint8_t default_watch_face_end[] asm("_binary_default_watch_face_jpg_end");
 
-static constexpr uint32_t PWR_BUTTON_INPUT_MASK = 1U << IO_EXPANDER_PIN_NUM_4;
+static constexpr uint32_t PWR_BUTTON_INPUT_MASK = IO_EXPANDER_PIN_NUM_4;
 
 // YGSoul display-only styling. Keep these values local to this board so other
 // boards and the conversation state machine keep their existing behavior.
