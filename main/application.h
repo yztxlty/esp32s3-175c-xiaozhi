@@ -201,6 +201,7 @@ private:
                             const char* gallery_item_id = nullptr);
     void EnterConversationListening(const char* prompt);
     void EnterVoiceDismissed();
+    bool EnterVoiceStandby();
     void ListenForPairingCommand();
     void SpeakPrompt(const char* text);
     void StartActivationIfNeeded();

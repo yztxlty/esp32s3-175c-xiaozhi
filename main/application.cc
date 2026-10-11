@@ -762,11 +762,7 @@ void Application::InitializeProtocol() {
                         display->SetChatMessage("user", message.c_str());
                     });
                 }
-                if (IsVoiceDismissCommand(text->valuestring)) {
-                    Schedule([this, generation]() {
-                        if (generation == physical_reply_generation_.load() && !physical_reply_blocked_.load()) EnterVoiceDismissed();
-                    });
-                } else if (HandleWifiConfigVoiceCommand(text->valuestring)) {
+                if (HandleWifiConfigVoiceCommand(text->valuestring)) {
                     // Pairing voice commands only.
                 } else if (GetDeviceState() == kDeviceStateWifiConfiguring) {
                     AbortSpeaking(kAbortReasonNone);
@@ -984,6 +980,15 @@ void Application::HandleCustomMessage(const cJSON* root) {
         error_code = "device_content_busy";
     } else if (FactoryReset::Pending() && strcmp(command->valuestring, "factoryReset") != 0) {
         error_code = "reset_in_progress";
+    } else if (strcmp(command->valuestring, "enterStandby") == 0) {
+        auto params = cJSON_GetObjectItem(payload, "params");
+        auto binding = cJSON_GetObjectItem(params, "bindingVersion");
+        if (!cJSON_IsObject(params) || cJSON_GetArraySize(params) != (binding ? 1 : 0) ||
+            (binding && (!cJSON_IsString(binding) || !binding->valuestring[0]))) error_code = "invalid_params";
+        else {
+            succeeded = EnterVoiceStandby();
+            if (!succeeded) error_code = "device_busy";
+        }
     } else if (strcmp(command->valuestring, "setVolume") == 0) {
         auto params = cJSON_GetObjectItem(payload, "params");
         auto value = cJSON_IsObject(params) ? cJSON_GetObjectItem(params, "value") : nullptr;
@@ -2140,6 +2145,19 @@ void Application::EnterStandby() {
     board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
     audio_service_.EnableVoiceProcessing(false);
     audio_service_.EnableWakeWordDetection(!music_player_visible_.load());
+}
+
+bool Application::EnterVoiceStandby() {
+    if (IsPhysicalInputBlocked()) return false;
+    AbortSpeaking(kAbortReasonNone);
+    ++physical_reply_generation_;
+    physical_reply_blocked_ = true;
+    audio_service_.ResetDecoder();
+    voice_session_active_ = false;
+    awaiting_reply_ = false;
+    EnterStandby();
+    FencePhysicalReply();
+    return GetDeviceState() == kDeviceStateIdle;
 }
 
 void Application::EnterVoiceDismissed() {
