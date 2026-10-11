@@ -58,7 +58,7 @@ public:
     /**
      * Enter WiFi configuration mode (thread-safe, can be called from any task)
      */
-    void EnterWifiConfigMode();
+    void EnterWifiConfigMode() override;
 
     /**
      * Voice/MCP enter: start BLE provisioning without dropping the current Wi-Fi
@@ -69,12 +69,12 @@ public:
     /**
      * Voice/MCP exit: stop BLE provisioning immediately.
      */
-    void ExitWifiConfigMode();
+    void ExitWifiConfigMode() override;
     
     /**
      * Check if in WiFi config mode
      */
-    bool IsInWifiConfigMode() const;
+    bool IsInWifiConfigMode() const override;
 };
 
 #endif // WIFI_BOARD_H

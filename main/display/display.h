@@ -15,6 +15,8 @@
 #include <string>
 #include <chrono>
 
+enum class YGSoulNavigation { Back, Menu, Chat };
+
 class Theme {
 public:
     Theme(const std::string& name) : name_(name) {}
@@ -45,6 +47,10 @@ public:
     virtual void PrepareGalleryDownload() {}
     virtual bool PrepareFactoryReset() { return false; }
     virtual void RefreshGallery() {}
+    virtual bool IsMusicPlayerPage() { return false; }
+    virtual bool ClosePhysicalPopup() { return false; }
+    virtual bool IsPhysicalMenuPage() { return false; }
+    virtual void NavigatePhysical(YGSoulNavigation navigation) {}
     virtual void RefreshWatchFace() {}
     virtual void SetupUI() { 
         setup_ui_called_ = true;

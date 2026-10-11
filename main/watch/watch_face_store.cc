@@ -44,6 +44,7 @@ bool Download(const std::string& url, const std::string& path,
     size_t total = 0;
     bool ok = true;
     while (total < expected_bytes) {
+        if (ContentStorage::GetInstance().TransferCancelled()) { ok = false; break; }
         const int read = http->Read(buffer, std::min(sizeof(buffer), expected_bytes - total));
         if (read <= 0 || fwrite(buffer, 1, read, file) != static_cast<size_t>(read)) { ok = false; break; }
         if (total < sizeof(head)) memcpy(head + total, buffer, std::min<size_t>(read, sizeof(head) - total));
@@ -107,6 +108,7 @@ bool WatchFaceStore::Apply(const cJSON* params) {
         std::remove(temporary.c_str());
         return false;
     }
+    if (!ContentStorage::GetInstance().BeginTransferCommit()) return false;
     std::remove(final_path.c_str());
     if (std::rename(temporary.c_str(), final_path.c_str()) != 0) return false;
     Settings writable("watch_face", true);

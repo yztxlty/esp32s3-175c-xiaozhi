@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -40,6 +41,21 @@ public:
     static ContentStorage& GetInstance();
     ~ContentStorage();
 
+    void BeginTransfer() { transfer_ = Transfer::Downloading; }
+    void EndTransfer() { transfer_ = Transfer::None; }
+    bool TransferActive() const { return transfer_ != Transfer::None; }
+    bool TransferCancelled() const { return transfer_ == Transfer::Cancelled; }
+    bool TransferCommitting() const { return transfer_ == Transfer::Committing; }
+    bool CancelTransfer() {
+        auto state = Transfer::Downloading;
+        transfer_.compare_exchange_strong(state, Transfer::Cancelled);
+        return transfer_ == Transfer::None;
+    }
+    bool BeginTransferCommit() {
+        auto state = Transfer::Downloading;
+        if (transfer_.compare_exchange_strong(state, Transfer::Committing)) return true;
+        return state == Transfer::None || state == Transfer::Committing;
+    }
     bool Initialize();
     bool FormatGallery();
     bool ResetUserContent();
@@ -113,6 +129,8 @@ private:
     ContentStorage(const ContentStorage&) = delete;
     ContentStorage& operator=(const ContentStorage&) = delete;
 
+    enum class Transfer { None, Downloading, Cancelled, Committing };
+    std::atomic<Transfer> transfer_{Transfer::None};
     Health health_ = Health::Unavailable;
     int32_t wl_handle_ = -1;
     int32_t gallery_wl_handle_ = -1;

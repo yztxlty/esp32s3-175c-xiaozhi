@@ -7,7 +7,7 @@
 
 #include "codecs/box_audio_codec.h"
 #include "application.h"
-#include "button.h"
+#include "ui/ygsoul_physical_buttons.h"
 #include "led/single_led.h"
 #include "config.h"
 #include "power_save_timer.h"
@@ -53,7 +53,6 @@ extern const uint8_t default_watch_face_start[] asm("_binary_default_watch_face_
 extern const uint8_t default_watch_face_end[] asm("_binary_default_watch_face_jpg_end");
 
 static constexpr uint32_t PWR_BUTTON_INPUT_MASK = 1U << IO_EXPANDER_PIN_NUM_4;
-static constexpr int64_t PWR_BUTTON_LONG_PRESS_US = 3 * 1000 * 1000;
 
 // YGSoul display-only styling. Keep these values local to this board so other
 // boards and the conversation state machine keep their existing behavior.
@@ -72,7 +71,7 @@ class Pmic : public Axp2101 {
 public:
     Pmic(i2c_master_bus_handle_t i2c_bus, uint8_t addr) : Axp2101(i2c_bus, addr) {
         WriteReg(0x22, 0b110); // PWRON > OFFLEVEL as POWEROFF Source enable
-        WriteReg(0x27, 0x1C);  // hold 10s to power off
+        WriteReg(0x27, 0x18);  // 软件7秒关机；AXP2101原生8秒兜底，开机128ms保持不变
 
         // Disable All DCs but DC1
         WriteReg(0x80, 0x01);
@@ -680,9 +679,7 @@ private:
 
     static void BackClickCallback(lv_event_t* event) {
         auto self = static_cast<CustomLcdDisplay*>(lv_event_get_user_data(event));
-        self->launcher_state_.Back();
-        if (self->launcher_state_.page() == YGSoulPage::kDesktop) self->HideLauncher();
-        else self->RenderLauncher();
+        self->NavigatePhysical(YGSoulNavigation::Back);
     }
 
     static void MusicClickCallback(lv_event_t* event) {
@@ -1704,17 +1701,35 @@ public:
         lv_display_add_event_cb(display_, rounder_event_cb, LV_EVENT_INVALIDATE_AREA, NULL);
     }
 
-    bool IsMusicPlayerPage() {
+    bool IsMusicPlayerPage() override {
         DisplayLockGuard lock(this);
         return lock && launcher_state_.page() == YGSoulPage::kMusicPlayer;
     }
 
-    bool ExitWatchForPhysicalButton() {
+    bool ClosePhysicalPopup() override {
         DisplayLockGuard lock(this);
-        if (!lock || launcher_state_.page() != YGSoulPage::kWatch) return false;
-        launcher_state_.Home();
-        HideLauncher();
+        if (!lock || !gallery_confirm_) return false;
+        lv_obj_delete(gallery_confirm_);
+        gallery_confirm_ = nullptr;
+        if (gallery_timer_) lv_timer_resume(gallery_timer_);
         return true;
+    }
+
+    bool IsPhysicalMenuPage() override {
+        DisplayLockGuard lock(this);
+        return lock && launcher_state_.page() != YGSoulPage::kDesktop && launcher_state_.page() != YGSoulPage::kChat;
+    }
+
+    void NavigatePhysical(YGSoulNavigation navigation) override {
+        ClosePhysicalPopup();
+        if (music_client_) music_client_->Stop();
+        DisplayLockGuard lock(this);
+        if (!lock) return;
+        if (navigation == YGSoulNavigation::Back) launcher_state_.Back();
+        else if (navigation == YGSoulNavigation::Menu) launcher_state_.Menu();
+        else launcher_state_.Home();
+        if (launcher_state_.page() == YGSoulPage::kDesktop) HideLauncher();
+        else RenderLauncher();
     }
 
     bool PrepareFactoryReset() override {
@@ -2036,16 +2051,14 @@ private:
     std::atomic_bool steps_available_{false};
     bool low_battery_shutdown_requested_ = false;
     bool last_discharging_ = false;
-    Button boot_button_;
+    YGSoulPhysicalButtons physical_buttons_;
     CustomLcdDisplay* display_;
     CustomBacklight* backlight_;
     esp_io_expander_handle_t io_expander = NULL;
     PowerSaveTimer* power_save_timer_;
     esp_timer_handle_t pwr_button_timer_ = nullptr;
-    bool pwr_button_pressed_ = false;
-    bool pwr_button_long_pressed_ = false;
     bool super_power_save_ = false;
-    int64_t pwr_button_pressed_at_us_ = 0;
+    std::atomic_bool screen_off_{false};
 
     void InitializePowerSaveTimer() {
         // 保留 Wi-Fi / WSS 会话；该设备只进入低亮度省电模式，绝不由空闲计时器断电。
@@ -2066,6 +2079,7 @@ private:
         });
         power_save_timer_->OnExitSleepMode([this]() {
             super_power_save_ = false;
+            screen_off_ = false;
             GetDisplay()->SetPowerSaveMode(false);
             GetBacklight()->RestoreBrightness();
         });
@@ -2102,40 +2116,16 @@ private:
     }
 
     void HandlePwrButton() {
-        if (io_expander == NULL) {
-            return;
-        }
+        if (io_expander == NULL) return;
         uint32_t levels = 0;
-        if (esp_io_expander_get_level(io_expander, PWR_BUTTON_INPUT_MASK, &levels) != ESP_OK) {
-            ESP_LOGW(TAG, "PWR: failed to read EXIO4");
-            return;
-        }
-        // EXIO4 is active-low on this board; invert only this read, not the PWR semantics.
-        const bool pressed = (levels & PWR_BUTTON_INPUT_MASK) == 0;
-        const int64_t now_us = esp_timer_get_time();
-        if (pressed && !pwr_button_pressed_) {
-            pwr_button_pressed_ = true;
-            pwr_button_long_pressed_ = false;
-            pwr_button_pressed_at_us_ = now_us;
-            return;
-        }
-        if (pressed && !pwr_button_long_pressed_ && now_us - pwr_button_pressed_at_us_ >= PWR_BUTTON_LONG_PRESS_US) {
-            pwr_button_long_pressed_ = true;
-            ESP_LOGI(TAG, "PWR long press 3s, enter super power save raw=0x%lx", (unsigned long)levels);
-            EnterSuperPowerSave();
-            return;
-        }
-        if (!pressed && pwr_button_pressed_) {
-            if (!pwr_button_long_pressed_) {
-                ESP_LOGI(TAG, "PWR short press, toggle super power save raw=0x%lx", (unsigned long)levels);
-                if (super_power_save_) {
-                    ExitSuperPowerSave();
-                } else {
-                    EnterSuperPowerSave();
-                }
-            }
-            pwr_button_pressed_ = false;
-        }
+        if (esp_io_expander_get_level(io_expander, PWR_BUTTON_INPUT_MASK, &levels) != ESP_OK) return;
+        const bool power = (levels & PWR_BUTTON_INPUT_MASK) == 0;
+        const bool boot = gpio_get_level(BOOT_BUTTON_GPIO) == 0;
+        const bool busy = Application::GetInstance().IsPhysicalInputBlocked();
+        physical_buttons_.Poll(esp_timer_get_time(), boot, power, [](YGSoulButtonAction action) {
+            auto& app = Application::GetInstance();
+            app.HandlePhysicalButton(action);
+        }, busy);
     }
 
     void InitializePwrButton() {
@@ -2222,38 +2212,11 @@ private:
     }
 
     void InitializeButtons() {
-        boot_button_.OnClick([this]() {
-            ESP_LOGI(TAG, "BOOT short press");
-            auto& app = Application::GetInstance();
-            if (super_power_save_) {
-                const bool wake_player_only = display_ != nullptr && display_->IsMusicPlayerPage();
-                ExitSuperPowerSave();
-                if (wake_player_only) return;
-            }
-            if (app.GetDeviceState() == kDeviceStateStarting) {
-                if (display_ != nullptr) display_->ExitWatchForPhysicalButton();
-                EnterWifiConfigMode();
-                return;
-            }
-            const bool exited_watch = display_ != nullptr && display_->ExitWatchForPhysicalButton();
-            if (exited_watch && app.GetDeviceState() != kDeviceStateIdle) return;
-            app.ToggleChatState();
-        });
-
-        boot_button_.OnLongPress([this]() {
-            ESP_LOGI(TAG, "BOOT long press 3s, enter wifi config");
-            if (display_ != nullptr) display_->ExitWatchForPhysicalButton();
-            EnterWifiConfigMode();
-        });
-
-#if CONFIG_USE_DEVICE_AEC
-        boot_button_.OnDoubleClick([this]() {
-            auto& app = Application::GetInstance();
-            if (app.GetDeviceState() == kDeviceStateIdle) {
-                app.SetAecMode(app.GetAecMode() == kAecOff ? kAecOnDeviceSide : kAecOff);
-            }
-        });
-#endif
+        gpio_config_t config = {};
+        config.pin_bit_mask = 1ULL << BOOT_BUTTON_GPIO;
+        config.mode = GPIO_MODE_INPUT;
+        config.pull_up_en = GPIO_PULLUP_ENABLE;
+        ESP_ERROR_CHECK(gpio_config(&config));
     }
 
     void InitializeDisplay() {
@@ -2327,7 +2290,7 @@ private:
     }
 
 public:
-    WaveshareEsp32s3TouchAMOLED1inch75() : boot_button_(BOOT_BUTTON_GPIO, false, 3000) {
+    WaveshareEsp32s3TouchAMOLED1inch75() {
         InitializePowerSaveTimer();
         InitializeCodecI2c();
         InitializeTca9554();
@@ -2339,6 +2302,40 @@ public:
         InitializeTouch();
         InitializeButtons();
         InitializePwrButton();
+    }
+
+    bool ArePhysicalButtonsReleased() override {
+        uint32_t levels = 0;
+        return io_expander && gpio_get_level(BOOT_BUTTON_GPIO) != 0 &&
+            esp_io_expander_get_level(io_expander, PWR_BUTTON_INPUT_MASK, &levels) == ESP_OK &&
+            (levels & PWR_BUTTON_INPUT_MASK) != 0;
+    }
+
+    bool IsScreenOff() const override { return screen_off_.load() || super_power_save_; }
+
+    void WakeScreen() override {
+        screen_off_ = false;
+        super_power_save_ = false;
+        power_save_timer_->WakeUp();
+        GetDisplay()->SetPowerSaveMode(false);
+        GetBacklight()->RestoreBrightness();
+    }
+
+    void ToggleScreen() override {
+        if (IsScreenOff()) { WakeScreen(); return; }
+        screen_off_ = true;
+        GetDisplay()->SetPowerSaveMode(true);
+        GetBacklight()->SetBrightness(0);
+    }
+
+    void StandbyScreen() override {
+        EnterSuperPowerSave();
+        screen_off_ = true;
+        GetBacklight()->SetBrightness(0);
+    }
+
+    void PowerOffForButton() override {
+        if (pmic_) pmic_->PowerOff();
     }
 
     virtual AudioCodec* GetAudioCodec() override {
@@ -2423,7 +2420,7 @@ public:
 
     virtual void SetPowerSaveLevel(PowerSaveLevel level) override {
         if (level != PowerSaveLevel::LOW_POWER) {
-            power_save_timer_->WakeUp();
+            WakeScreen();
         }
         WifiBoard::SetPowerSaveLevel(level);
     }

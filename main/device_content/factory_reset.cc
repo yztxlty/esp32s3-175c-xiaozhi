@@ -165,7 +165,8 @@ bool FactoryReset::Cleanup() {
     }
     cleanup_attempted = true;
     // Pending cancels downloads; the lease covers the entire writer, including rollback/Resume.
-    const bool stopped = RoleAnimationStore::GetInstance().StopForFactoryReset();
+    const bool content_stopped = ContentStorage::GetInstance().CancelTransfer();
+    const bool stopped = content_stopped && RoleAnimationStore::GetInstance().StopForFactoryReset();
     bool resources = stopped && Board::GetInstance().GetDisplay()->PrepareFactoryReset();
     resources = resources && ContentStorage::GetInstance().ResetUserContent();
     bool settings = stopped;

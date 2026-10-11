@@ -89,6 +89,9 @@ bool Application::SetDeviceState(DeviceState state) {
 }
 
 void Application::Initialize() {
+    // ESP-IDF 使用 POSIX 时区，CST-8 对应 Asia/Shanghai（北京时间）。
+    setenv("TZ", "CST-8", 1);
+    tzset();
     ygsoul::diagnostics::Client::GetInstance().Initialize();
     ESP_LOGI(TAG, "Boot reset reason=%d", static_cast<int>(esp_reset_reason()));
     auto& board = Board::GetInstance();
@@ -316,7 +319,11 @@ void Application::StartNetworkTimeSync() {
         3, ESP_SNTP_SERVER_LIST("ntp.aliyun.com", "cn.pool.ntp.org", "pool.ntp.org"));
     config.smooth_sync = false;
     config.sync_cb = [](timeval* tv) {
-        ESP_LOGI(TAG, "SNTP synchronized: %lld", static_cast<long long>(tv->tv_sec));
+        struct tm local = {};
+        localtime_r(&tv->tv_sec, &local);
+        char text[32];
+        strftime(text, sizeof(text), "%Y-%m-%d %H:%M:%S", &local);
+        ESP_LOGI(TAG, "SNTP synchronized: %lld Asia/Shanghai %s", static_cast<long long>(tv->tv_sec), text);
     };
     const esp_err_t error = esp_netif_sntp_init(&config);
     network_time_sync_started_ = error == ESP_OK || error == ESP_ERR_INVALID_STATE;
@@ -670,12 +677,14 @@ void Application::InitializeProtocol() {
     });
 
     protocol_->OnIncomingAudio([this](std::unique_ptr<AudioStreamPacket> packet) {
-        if (voice_session_active_.load() && GetDeviceState() == kDeviceStateSpeaking) {
+        if (voice_session_active_.load() && !physical_reply_blocked_.load() && GetDeviceState() == kDeviceStateSpeaking) {
             audio_service_.PushPacketToDecodeQueue(std::move(packet));
         }
     });
 
     protocol_->OnAudioChannelOpened([this, codec, &board]() {
+        physical_reply_fences_ = 0;
+        physical_reply_blocked_ = false;
         board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
         if (protocol_->server_sample_rate() != codec->output_sample_rate()) {
             ESP_LOGW(TAG, "Server sample rate %d does not match device output sample rate %d, resampling may cause distortion",
@@ -702,15 +711,20 @@ void Application::InitializeProtocol() {
         // Parse JSON data
         auto type = cJSON_GetObjectItem(root, "type");
         if (strcmp(type->valuestring, "tts") == 0) {
+            if (physical_reply_blocked_.load()) return;
+            const auto generation = physical_reply_generation_.load();
             auto state = cJSON_GetObjectItem(root, "state");
             if (strcmp(state->valuestring, "start") == 0) {
                 tts_display_text_.clear();
-                Schedule([this]() {
+                Schedule([this, generation]() {
+                    if (generation != physical_reply_generation_.load() || physical_reply_blocked_.load()) return;
+                    awaiting_reply_ = false;
                     aborted_ = false;
                     SetDeviceState(kDeviceStateSpeaking);
                 });
             } else if (strcmp(state->valuestring, "stop") == 0) {
-                Schedule([this]() {
+                Schedule([this, generation]() {
+                    if (generation != physical_reply_generation_.load() || physical_reply_blocked_.load()) return;
                     if (GetDeviceState() != kDeviceStateSpeaking) {
                         return;
                     }
@@ -726,35 +740,46 @@ void Application::InitializeProtocol() {
                     ESP_LOGI(TAG, "<< %s", text->valuestring);
                     if (show_tts_text_) {
                         tts_display_text_ += text->valuestring;
-                        Schedule([display, message = tts_display_text_]() {
+                        Schedule([this, display, generation, message = tts_display_text_]() {
+                            if (generation != physical_reply_generation_.load() || physical_reply_blocked_.load()) return;
                             display->SetChatMessage("assistant", message.c_str());
                         });
                     }
                 }
             }
+        } else if (strcmp(type->valuestring, "pong") == 0) {
+            Schedule([this]() { AcceptPhysicalReplyFence(); });
         } else if (strcmp(type->valuestring, "stt") == 0) {
+            if (physical_reply_blocked_.load()) return;
+            const auto generation = physical_reply_generation_.load();
             auto text = cJSON_GetObjectItem(root, "text");
             const bool is_final = cJSON_IsTrue(cJSON_GetObjectItem(root, "is_final"));
             if (cJSON_IsString(text)) {
                 ESP_LOGI(TAG, ">> %s", text->valuestring);
                 if (show_asr_text_) {
-                    Schedule([display, message = std::string(text->valuestring)]() {
+                    Schedule([this, display, generation, message = std::string(text->valuestring)]() {
+                        if (generation != physical_reply_generation_.load() || physical_reply_blocked_.load()) return;
                         display->SetChatMessage("user", message.c_str());
                     });
                 }
                 if (IsVoiceDismissCommand(text->valuestring)) {
-                    Schedule([this]() { EnterVoiceDismissed(); });
+                    Schedule([this, generation]() {
+                        if (generation == physical_reply_generation_.load() && !physical_reply_blocked_.load()) EnterVoiceDismissed();
+                    });
                 } else if (HandleWifiConfigVoiceCommand(text->valuestring)) {
                     // Pairing voice commands only.
                 } else if (GetDeviceState() == kDeviceStateWifiConfiguring) {
                     AbortSpeaking(kAbortReasonNone);
                 } else if (is_final) {
-                    Schedule([this]() {
+                    Schedule([this, generation]() {
+                        if (generation != physical_reply_generation_.load() || physical_reply_blocked_.load()) return;
+                        awaiting_reply_ = voice_session_active_.load();
                         if (voice_session_active_.load() && GetDeviceState() == kDeviceStateListening)
                             RoleAnimationStore::GetInstance().Show("thinking");
                     });
                 } else {
-                    Schedule([this]() {
+                    Schedule([this, generation]() {
+                        if (generation != physical_reply_generation_.load() || physical_reply_blocked_.load()) return;
                         if (voice_session_active_.load() && GetDeviceState() == kDeviceStateListening)
                             RoleAnimationStore::GetInstance().Show("listening");
                     });
@@ -850,7 +875,11 @@ void Application::InitializeManagementClient() {
         auto incoming_command = incoming_payload ? cJSON_GetObjectItem(incoming_payload, "command") : nullptr;
         const bool animation_apply = cJSON_IsString(incoming_command) &&
             strcmp(incoming_command->valuestring, "applyRoleAnimations") == 0;
-        if (animation_apply) {
+        const bool content_apply = animation_apply || (cJSON_IsString(incoming_command) &&
+            (strcmp(incoming_command->valuestring, "prepareRoleVisual") == 0 ||
+             strcmp(incoming_command->valuestring, "applyGallery") == 0 ||
+             strcmp(incoming_command->valuestring, "applyWatchFace") == 0));
+        if (content_apply) {
             auto incoming_id = cJSON_GetObjectItem(incoming_payload, "requestId");
             const std::string request = cJSON_IsString(incoming_id) ? incoming_id->valuestring : "";
             cJSON_Delete(incoming);
@@ -865,25 +894,28 @@ void Application::InitializeManagementClient() {
                 auto result = cJSON_AddObjectToObject(reply, "payload");
                 cJSON_AddStringToObject(result, "requestId", request.c_str());
                 cJSON_AddStringToObject(result, "status", "FAILED");
-                cJSON_AddStringToObject(result, "errorCode", "role_animation_device_busy");
+                cJSON_AddStringToObject(result, "errorCode", animation_apply ? "role_animation_device_busy" : "device_content_busy");
                 char* body = cJSON_PrintUnformatted(reply);
                 if (body && management_client_) management_client_->Send(body);
                 if (body) cJSON_free(body);
                 cJSON_Delete(reply);
                 return;
             }
-            struct Work { Application* app; std::string message; };
-            auto* work = new (std::nothrow) Work{this, message};
+            if (!animation_apply) ContentStorage::GetInstance().BeginTransfer();
+            struct Work { Application* app; std::string message; bool transfer; };
+            auto* work = new (std::nothrow) Work{this, message, !animation_apply};
             if (work == nullptr || xTaskCreateWithCaps([](void* arg) {
                     std::unique_ptr<Work> job(static_cast<Work*>(arg));
                     auto root = cJSON_Parse(job->message.c_str());
                     if (root != nullptr) job->app->HandleCustomMessage(root);
                     cJSON_Delete(root);
+                    if (job->transfer) ContentStorage::GetInstance().EndTransfer();
                     job->app->animation_worker_active_ = false;
                     vTaskDeleteWithCaps(nullptr);
                 }, "role_anim_apply", 12288, work, 2, nullptr,
                 MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) != pdPASS) {
                 delete work;
+                if (!animation_apply) ContentStorage::GetInstance().EndTransfer();
                 animation_worker_active_ = false;
                 ESP_LOGE(TAG, "Animation worker allocation failed: request=%s", request.c_str());
                 auto reply = cJSON_CreateObject();
@@ -891,7 +923,7 @@ void Application::InitializeManagementClient() {
                 auto result = cJSON_AddObjectToObject(reply, "payload");
                 cJSON_AddStringToObject(result, "requestId", request.c_str());
                 cJSON_AddStringToObject(result, "status", "FAILED");
-                cJSON_AddStringToObject(result, "errorCode", "role_animation_device_busy");
+                cJSON_AddStringToObject(result, "errorCode", animation_apply ? "role_animation_device_busy" : "device_content_busy");
                 char* body = cJSON_PrintUnformatted(reply);
                 if (body && management_client_) management_client_->Send(body);
                 if (body) cJSON_free(body);
@@ -929,6 +961,18 @@ void Application::HandleCustomMessage(const cJSON* root) {
     if (!cJSON_IsString(request_id) || !cJSON_IsString(command)) {
         return;
     }
+    const std::string button_command = command->valuestring;
+    const bool critical_command = button_command == "clearGallery" || button_command == "clearStorage" ||
+        button_command == "factoryReset" || button_command == "unbind" ||
+        button_command == "commitActiveRole" || button_command == "setActiveRole";
+    const bool content_mutation = button_command == "deleteGalleryItem" || button_command == "clearGallery" ||
+        button_command == "clearStorage" || button_command == "commitActiveRole" ||
+        button_command == "setActiveRole" || button_command == "unbind";
+    struct ButtonWriteGuard {
+        std::atomic_bool& blocked; bool critical;
+        ~ButtonWriteGuard() { if (critical) blocked = false; }
+    } button_write_guard{physical_buttons_blocked_, critical_command};
+    if (critical_command) physical_buttons_blocked_ = true;
     auto& board = Board::GetInstance();
     bool succeeded = false;
     bool command_changes_telemetry = false;
@@ -936,7 +980,9 @@ void Application::HandleCustomMessage(const cJSON* root) {
     size_t storage_reclaimed_bytes = 0;
     std::string deleted_gallery_item_id;
     const char* error_code = nullptr;
-    if (FactoryReset::Pending() && strcmp(command->valuestring, "factoryReset") != 0) {
+    if (animation_worker_active_.load() && content_mutation) {
+        error_code = "device_content_busy";
+    } else if (FactoryReset::Pending() && strcmp(command->valuestring, "factoryReset") != 0) {
         error_code = "reset_in_progress";
     } else if (strcmp(command->valuestring, "setVolume") == 0) {
         auto params = cJSON_GetObjectItem(payload, "params");
@@ -1546,6 +1592,141 @@ void Application::StopListening() {
     xEventGroupSetBits(event_group_, MAIN_EVENT_STOP_LISTENING);
 }
 
+void Application::FencePhysicalReply() {
+    if (protocol_ != nullptr && protocol_->IsAudioChannelOpened()) {
+        ++physical_reply_fences_;
+        // 复用服务端现有 ping/pong：回包之前拒绝被取消轮次的迟到识别与播报。
+        if (!protocol_->SendDeviceMessage("{\"type\":\"ping\"}")) --physical_reply_fences_;
+    }
+}
+
+void Application::AcceptPhysicalReplyFence() {
+    auto pending = physical_reply_fences_.load();
+    while (pending != 0 && !physical_reply_fences_.compare_exchange_weak(pending, pending - 1)) {}
+    if (pending == 1) physical_reply_blocked_ = false;
+}
+
+bool Application::IsPhysicalInputBlocked() const {
+    return physical_buttons_blocked_.load() || GetDeviceState() == kDeviceStateUpgrading ||
+        FactoryReset::Pending() || RoleAnimationStore::GetInstance().IsCommitting() || ContentStorage::GetInstance().TransferCommitting();
+}
+
+void Application::HandlePhysicalButton(YGSoulButtonAction action) {
+    const auto sampled_state = GetDeviceState();
+    const bool blocked = IsPhysicalInputBlocked();
+    const bool cancel_connect = !blocked && sampled_state == kDeviceStateConnecting && action == YGSoulButtonAction::BootClick;
+    if (cancel_connect) {
+        physical_connect_cancelled_ = true;
+        voice_session_active_ = false;
+    }
+    const int64_t sampled_at = esp_timer_get_time();
+    Schedule([this, action, sampled_at, sampled_state, blocked, cancel_connect]() {
+        // 长时间占用主任务的下载或初始化期间，不补执行过期短按。
+        const bool startup_hold = (sampled_state == kDeviceStateStarting || sampled_state == kDeviceStateActivating) &&
+            (action == YGSoulButtonAction::Pairing || action == YGSoulButtonAction::Restart);
+        if (cancel_connect) {
+            EnterStandby();
+            return;
+        }
+        if (blocked || (!startup_hold && esp_timer_get_time() - sampled_at > 500000)) {
+            if (blocked && (action == YGSoulButtonAction::PowerClick ||
+                            action == YGSoulButtonAction::BlockedPowerClick)) Board::GetInstance().WakeScreen();
+            Board::GetInstance().GetDisplay()->ShowNotification("系统忙，请稍后重试");
+            return;
+        }
+        DispatchPhysicalButton(action);
+    });
+}
+
+void Application::DispatchPhysicalButton(YGSoulButtonAction action) {
+    auto& board = Board::GetInstance();
+    auto display = board.GetDisplay();
+    const auto state = GetDeviceState();
+    if (action == YGSoulButtonAction::Blocked || action == YGSoulButtonAction::BlockedPowerClick) {
+        if (action == YGSoulButtonAction::BlockedPowerClick) board.WakeScreen();
+        display->ShowNotification("系统忙，请稍后重试"); return;
+    }
+    const bool hint = action == YGSoulButtonAction::PairingHint ||
+        action == YGSoulButtonAction::StandbyHint || action == YGSoulButtonAction::RestartHint;
+    if (FactoryReset::Pending() || state == kDeviceStateUpgrading || RoleAnimationStore::GetInstance().IsCommitting() || ContentStorage::GetInstance().TransferCommitting()) {
+        if (action == YGSoulButtonAction::PowerClick) board.WakeScreen();
+        display->ShowNotification("正在保存或升级，请稍后重试");
+        return;
+    }
+    if (hint) {
+        board.WakeScreen();
+        display->ShowNotification(action == YGSoulButtonAction::PairingHint ? "松开按键进入配网" :
+            action == YGSoulButtonAction::StandbyHint ? "松手进入待命省电，继续按至7秒关机" : "松开两键重启");
+        return;
+    }
+    const bool system = action == YGSoulButtonAction::Pairing || action == YGSoulButtonAction::Restart || action == YGSoulButtonAction::PowerOff;
+    if ((state == kDeviceStateUnknown || state == kDeviceStateStarting || state == kDeviceStateActivating || state == kDeviceStateFatalError) && !system) return;
+    const bool power_short = action == YGSoulButtonAction::PowerClick || action == YGSoulButtonAction::PowerDouble;
+    if (board.IsScreenOff() && (power_short || action == YGSoulButtonAction::BootClick)) {
+        const bool wake_only = power_short || display->IsMusicPlayerPage();
+        board.WakeScreen();
+        if (wake_only) return;
+    }
+    if (board.IsInWifiConfigMode()) {
+        if (action == YGSoulButtonAction::BootClick || action == YGSoulButtonAction::BootDouble || action == YGSoulButtonAction::Pairing) {
+            board.WakeScreen(); display->ShowNotification("正在配网，请使用当前配网页面"); return;
+        }
+        if (action == YGSoulButtonAction::PowerClick) { board.ToggleScreen(); return; }
+        if (action == YGSoulButtonAction::PowerDouble) { board.ExitWifiConfigMode(); return; }
+    }
+    if ((action == YGSoulButtonAction::Pairing || action == YGSoulButtonAction::Restart) && !board.ArePhysicalButtonsReleased()) {
+        display->ShowNotification("请先松开两键，再重试"); return;
+    }
+    if ((system || action == YGSoulButtonAction::Standby) &&
+        (!ContentStorage::GetInstance().CancelTransfer() || !RoleAnimationStore::GetInstance().CancelForSystemTransition())) {
+        display->ShowNotification("正在结束资源写入，请稍后重试"); return;
+    }
+    auto stop = [&]() {
+        if (state == kDeviceStateSpeaking || state == kDeviceStateListening || awaiting_reply_) AbortSpeaking(kAbortReasonNone);
+        ++physical_reply_generation_;
+        physical_reply_blocked_ = true;
+        audio_service_.ResetDecoder();
+        awaiting_reply_ = false;
+        EnterStandby();
+        FencePhysicalReply();
+    };
+    ESP_LOGI(TAG, "Physical button action=%d state=%d", static_cast<int>(action), static_cast<int>(state));
+    switch (action) {
+        case YGSoulButtonAction::BootClick:
+            if (display->IsPhysicalMenuPage()) {
+                stop(); display->NavigatePhysical(YGSoulNavigation::Chat); EnterConversationListening(nullptr);
+            } else if (state == kDeviceStateSpeaking || awaiting_reply_) {
+                stop(); EnterConversationListening(nullptr);
+            } else if (state == kDeviceStateListening || state == kDeviceStateConnecting) {
+                stop();
+            } else if (state == kDeviceStateIdle) {
+                if (physical_reply_fences_.load() == 0) physical_reply_blocked_ = false;
+                EnterConversationListening(nullptr);
+            }
+            break;
+        case YGSoulButtonAction::BootDouble:
+            stop(); board.WakeScreen(); display->NavigatePhysical(YGSoulNavigation::Menu); break;
+        case YGSoulButtonAction::PowerClick:
+            if (display->ClosePhysicalPopup()) break;
+            if (display->IsPhysicalMenuPage()) {
+                display->NavigatePhysical(YGSoulNavigation::Back);
+                if (!display->IsPhysicalMenuPage()) stop();
+            } else board.ToggleScreen();
+            break;
+        case YGSoulButtonAction::PowerDouble:
+            stop(); display->NavigatePhysical(YGSoulNavigation::Chat); board.WakeScreen(); break;
+        case YGSoulButtonAction::Standby:
+            stop(); display->NavigatePhysical(YGSoulNavigation::Chat); board.StandbyScreen(); break;
+        case YGSoulButtonAction::Pairing:
+            stop(); display->NavigatePhysical(YGSoulNavigation::Chat); board.WakeScreen(); board.EnterWifiConfigMode(); break;
+        case YGSoulButtonAction::PowerOff:
+            stop(); display->NavigatePhysical(YGSoulNavigation::Chat); board.PowerOffForButton(); break;
+        case YGSoulButtonAction::Restart:
+            stop(); display->NavigatePhysical(YGSoulNavigation::Chat); Reboot(); break;
+        default: break;
+    }
+}
+
 void Application::HandleToggleChatEvent() {
     auto state = GetDeviceState();
 
@@ -1620,6 +1801,7 @@ void Application::HandleStartListeningEvent() {
     }
 
     if (state == kDeviceStateIdle) {
+        physical_connect_cancelled_ = false;
         voice_session_active_ = true;
         if (!protocol_->IsAudioChannelOpened()) {
             SetDeviceState(kDeviceStateConnecting);
@@ -1652,6 +1834,7 @@ void Application::HandleStopListeningEvent() {
 }
 
 void Application::HandleWakeWordDetectedEvent() {
+    if (GetDeviceState() == kDeviceStateIdle && physical_reply_fences_.load() == 0) physical_reply_blocked_ = false;
     if (music_player_visible_.load()) {
         return;
     }
@@ -1675,6 +1858,7 @@ void Application::HandleWakeWordDetectedEvent() {
     }
 
     if (state == kDeviceStateIdle) {
+        physical_connect_cancelled_ = false;
         voice_session_active_ = true;
         // CRITICAL-RUNTIME-CONTRACT: retained standby WebSocket skips Connecting
         // and enters listening in this turn. Do not insert a reconnect here.
@@ -1917,6 +2101,7 @@ void Application::StartActivationIfNeeded() {
 }
 
 void Application::EnterConversationListening(const char* prompt) {
+    physical_connect_cancelled_ = false;
     voice_session_active_ = true;
     voice_dismissed_ = false;
     auto& board = Board::GetInstance();
@@ -1934,6 +2119,9 @@ void Application::EnterConversationListening(const char* prompt) {
             audio_service_.EnableWakeWordDetection(!music_player_visible_.load());
             return;
         }
+    }
+    if (!voice_session_active_.load() || physical_connect_cancelled_.load()) {
+        EnterStandby(); return;
     }
     SetListeningMode(GetDefaultListeningMode());
     SpeakPrompt(prompt);

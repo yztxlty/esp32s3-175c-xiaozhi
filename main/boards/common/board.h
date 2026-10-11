@@ -81,6 +81,15 @@ public:
     virtual bool GetBatteryLevel(int &level, bool& charging, bool& discharging);
     virtual bool GetStepCount(uint32_t& steps) { (void)steps; return false; }
     virtual void RefreshDynamicData() {}
+    virtual bool ArePhysicalButtonsReleased() { return true; }
+    virtual bool IsScreenOff() const { return false; }
+    virtual void WakeScreen() {}
+    virtual void ToggleScreen() {}
+    virtual void StandbyScreen() {}
+    virtual void PowerOffForButton() {}
+    virtual void EnterWifiConfigMode() {}
+    virtual void ExitWifiConfigMode() {}
+    virtual bool IsInWifiConfigMode() const { return false; }
     virtual bool SetAutoSleepMinutes(int minutes) { (void)minutes; return false; }
     virtual int GetAutoSleepMinutes() { return -1; }
     virtual std::string GetSystemInfoJson();

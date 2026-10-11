@@ -73,6 +73,7 @@ bool RoleVisualStore::Prepare(const std::string& resource_id, int version,
     size_t total = 0;
     bool ok = true;
     while (total < expected_bytes) {
+        if (ContentStorage::GetInstance().TransferCancelled()) { ok = false; break; }
         const int read = http->Read(buffer, std::min(sizeof(buffer), expected_bytes - total));
         if (read <= 0 || fwrite(buffer, 1, read, file) != static_cast<size_t>(read)) {
             ok = false;
@@ -100,6 +101,7 @@ bool RoleVisualStore::Prepare(const std::string& resource_id, int version,
         return false;
     }
 
+    if (!ContentStorage::GetInstance().BeginTransferCommit()) return false;
     Settings writable("companion", true);
     writable.SetString("prep_slot", slot);
     writable.SetString("prep_res", resource_id);

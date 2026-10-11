@@ -217,6 +217,22 @@ bool RoleAnimationStore::StopForFactoryReset() {
     return writer.try_lock_for(std::chrono::seconds(15));
 }
 
+bool RoleAnimationStore::IsCommitting() const {
+    std::lock_guard<std::mutex> lock(apply_mutex_);
+    return committing_;
+}
+
+bool RoleAnimationStore::CancelForSystemTransition() {
+    {
+        std::lock_guard<std::mutex> lock(apply_mutex_);
+        if (committing_) return false;
+        if (!active_request_id_.empty()) cancel_requested_ = true;
+    }
+    // 只中止未完成下载；不设置恢复出厂标记，不清除已安装套图。
+    std::unique_lock<std::timed_mutex> writer(reset_write_mutex_, std::defer_lock);
+    return writer.try_lock_for(std::chrono::milliseconds(200));
+}
+
 bool RoleAnimationStore::RequestCancel(const std::string& request_id) {
     std::lock_guard<std::recursive_mutex> state_lock(state_mutex_);
     std::lock_guard<std::mutex> lock(apply_mutex_);

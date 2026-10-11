@@ -64,7 +64,7 @@ extern std::map<std::string, std::map<std::string, std::string>> durable;
 extern std::map<unsigned, std::string> handles;
 extern bool commit_ok, cleanup_ok, display_ok, read_error, binding_read_error, cloud_ok;
 extern std::string status, captured, fail_commit_ns;
-extern bool pairing_error, worker_stopped;
+extern bool pairing_error, worker_stopped, transfer_stopped;
 extern int format_calls;
 inline int nvs_open(const char* ns, int mode, unsigned* h) {
     if (!mode && read_error) return 2;
@@ -112,6 +112,7 @@ public:
 class ContentStorage {
 public:
     static ContentStorage& GetInstance() { static ContentStorage s; return s; }
+    bool CancelTransfer() { return transfer_stopped; }
     bool ResetUserContent() { ++format_calls; return cleanup_ok; }
 };
 class GalleryStore {
@@ -154,7 +155,7 @@ std::map<unsigned, std::string> handles;
 std::map<unsigned, std::map<std::string, std::string>> writes;
 bool commit_ok=true, cleanup_ok=true, display_ok=true, read_error=false, binding_read_error=false, cloud_ok=true;
 std::string status="APPLIED", captured, fail_commit_ns;
-bool pairing_error=false, worker_stopped=true;
+bool pairing_error=false, worker_stopped=true, transfer_stopped=true;
 int format_calls=0;
 int main() {
     assert(!FactoryReset::Pending());
@@ -169,6 +170,11 @@ int main() {
     assert(!FactoryReset::Begin("another-reset", "APP", "new-owner"));
     assert(!FactoryReset::Acknowledge("APPLIED"));
     assert(FactoryReset::Pending());
+    transfer_stopped=false;
+    assert(!FactoryReset::Cleanup());
+    assert(format_calls==0);
+    assert(FactoryReset::Pending());
+    transfer_stopped=true;
     cleanup_ok=false;
     assert(!FactoryReset::Cleanup());
     assert(!FactoryReset::Sync("https://device.example"));

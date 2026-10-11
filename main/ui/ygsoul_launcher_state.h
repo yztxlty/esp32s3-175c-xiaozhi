@@ -25,6 +25,7 @@ public:
         if (gallery_index_ >= gallery_count_) gallery_index_ = 0;
     }
     void Back();
+    void Menu() { page_ = YGSoulPage::kFeatures; feature_page_ = 0; }
     void Home() { page_ = YGSoulPage::kDesktop; feature_page_ = 0; }
     YGSoulPage page() const { return page_; }
     size_t feature_page() const { return feature_page_; }

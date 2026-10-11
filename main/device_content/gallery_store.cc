@@ -75,6 +75,7 @@ bool Download(const std::string& url, const std::string& path,
     size_t total = 0;
     bool ok = true;
     while (total < expected_bytes) {
+        if (ContentStorage::GetInstance().TransferCancelled()) { ok = false; break; }
         const int read = http->Read(buffer, std::min(sizeof(buffer), expected_bytes - total));
         if (read <= 0 || fwrite(buffer, 1, read, file) != static_cast<size_t>(read)) {
             ESP_LOGE(TAG, "Download write stopped: read=%d total=%u errno=%d",
@@ -265,6 +266,7 @@ bool GalleryStore::Apply(const cJSON* params) {
     }
     auto interval = cJSON_GetObjectItem(manifest, "intervalSec");
     auto loop = cJSON_GetObjectItem(manifest, "loop");
+    if (!ContentStorage::GetInstance().BeginTransferCommit()) return rollback();
     if (!SaveManifest(resource->valuestring, version->valuestring,
                       cJSON_IsNumber(interval) ? interval->valueint : 5,
                       !cJSON_IsBool(loop) || cJSON_IsTrue(loop), next)) {
@@ -319,6 +321,7 @@ bool GalleryStore::SaveManifest(const std::string& resource_id, const std::strin
 }
 
 bool GalleryStore::DeleteItem(const std::string& item_id) {
+    if (ContentStorage::GetInstance().TransferActive()) return false;
     std::vector<Item> next;
     Item removed;
     std::string resource;

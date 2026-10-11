@@ -28,6 +28,8 @@ public:
                const char** failure_code = nullptr);
     bool RequestCancel(const std::string& request_id);
     bool IsApplying() const;
+    bool IsCommitting() const;
+    bool CancelForSystemTransition();
     bool IsApplyingRequest(const std::string& request_id) const;
     bool Show(const std::string& action_code);
     void Resume();

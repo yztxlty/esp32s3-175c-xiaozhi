@@ -82,19 +82,14 @@ def test_watch_page_is_not_preempted_by_automatic_conversation_updates():
     assert "StopWatchClock();" not in download
 
 
-def test_physical_button_explicitly_exits_watch_before_starting_chat():
+def test_physical_button_exits_all_menu_pages_before_starting_chat():
     source = BOARD.read_text()
-    exit_watch = source[source.index("bool ExitWatchForPhysicalButton") : source.index("void PrepareGalleryDownload")]
-    button = source[source.index("void InitializeButtons()") : source.index("void InitializeTouch")]
-    assert "launcher_state_.page() != YGSoulPage::kWatch" in exit_watch
-    assert "launcher_state_.Home();" in exit_watch
-    assert "HideLauncher();" in exit_watch
-    assert "display_->ExitWatchForPhysicalButton();" in button
-    assert "const bool exited_watch = display_ != nullptr && display_->ExitWatchForPhysicalButton();" in button
-    assert "if (exited_watch && app.GetDeviceState() != kDeviceStateIdle) return;" in button
-    assert button.index("const bool exited_watch") < button.index("app.ToggleChatState();")
-    long_press = button[button.index("boot_button_.OnLongPress") : button.index("#if CONFIG_USE_DEVICE_AEC")]
-    assert long_press.index("ExitWatchForPhysicalButton") < long_press.index("EnterWifiConfigMode")
+    nav=source[source.index('void NavigatePhysical'):source.index('bool PrepareFactoryReset')]
+    app=(ROOT/'main/application.cc').read_text()
+    dispatch=app[app.index('void Application::DispatchPhysicalButton'):app.index('void Application::HandleToggleChatEvent')]
+    assert 'launcher_state_.Home();' in nav and 'HideLauncher();' in nav
+    assert 'display->IsPhysicalMenuPage()' in dispatch
+    assert 'display->NavigatePhysical(YGSoulNavigation::Chat); EnterConversationListening(nullptr)' in dispatch
 
 
 def test_board_reads_qmi8658_hardware_pedometer_without_fake_steps():

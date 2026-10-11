@@ -209,7 +209,8 @@ def test_tts_subtitle_accumulates_sentences_until_current_reply_finishes():
     assert "tts_display_text_" in header
     assert "tts_display_text_.clear()" in tts
     assert "tts_display_text_ +=" in tts
-    assert 'Schedule([display, message = tts_display_text_]' in tts
+    assert 'message = tts_display_text_]' in tts
+    assert 'generation != physical_reply_generation_.load()' in tts
     assert 'SetChatMessage("assistant", message.c_str())' in tts
 
 
@@ -295,7 +296,7 @@ def test_media_download_restores_the_active_role_after_releasing_animation_memor
         ('applyGallery', 'applyWatchFace'),
         ('applyWatchFace', 'deleteGalleryItem'),
     ):
-        handler = application[application.index(f'"{command}"'):]
+        handler = application[application.index(f'strcmp(command->valuestring, "{command}")'): ]
         handler = handler[:handler.index(f'"{end_marker}"')]
         assert 'RoleAnimationStore::GetInstance().Resume();' in handler
 

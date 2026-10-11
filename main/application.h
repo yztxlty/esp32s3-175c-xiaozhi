@@ -1,5 +1,6 @@
 #ifndef _APPLICATION_H_
 #define _APPLICATION_H_
+#include "ui/ygsoul_physical_buttons.h"
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/event_groups.h>
@@ -111,6 +112,9 @@ public:
     bool UpgradeFirmware(const std::string& url, const std::string& version = "");
     bool CanEnterSleepMode();
     void EnterStandby();
+    void HandlePhysicalButton(YGSoulButtonAction action);
+    bool IsPhysicalInputBlocked() const;
+    bool IsPhysicalConnectCancelled() const { return physical_connect_cancelled_.load(); }
     void SendMcpMessage(const std::string& payload);
     void SetAecMode(AecMode mode);
     AecMode GetAecMode() const { return aec_mode_; }
@@ -149,6 +153,12 @@ private:
     bool assets_version_checked_ = false;
     bool play_popup_on_listening_ = false;  // Flag to play popup sound after state changes to listening
     bool voice_dismissed_ = false;
+    std::atomic_bool awaiting_reply_{false};
+    std::atomic_bool physical_reply_blocked_{false};
+    std::atomic<unsigned> physical_reply_generation_{0};
+    std::atomic_bool physical_buttons_blocked_{false};
+    std::atomic_bool physical_connect_cancelled_{false};
+    std::atomic<unsigned> physical_reply_fences_{0};
     std::atomic_bool voice_session_active_{false};
     std::atomic_bool music_player_visible_{false};
     bool show_asr_text_ = true;
@@ -163,6 +173,9 @@ private:
     // Event handlers
     void HandleStateChangedEvent();
     void HandleToggleChatEvent();
+    void DispatchPhysicalButton(YGSoulButtonAction action);
+    void FencePhysicalReply();
+    void AcceptPhysicalReplyFence();
     void HandleStartListeningEvent();
     void HandleStopListeningEvent();
     void HandleNetworkConnectedEvent();

@@ -7,74 +7,19 @@ ROOT = Path(__file__).parents[1]
 BOARD = ROOT / 'main/boards/waveshare/esp32-s3-touch-amoled-1.75/esp32-s3-touch-amoled-1.75.cc'
 
 
-def test_actual_boot_callback_wakes_player_screen_before_chat(tmp_path):
-    source = BOARD.read_text()
-    method = source[source.index('    void InitializeButtons() {'):source.index('    void InitializeDisplay() {')]
-    program = r'''
-#include <cassert>
-#include <functional>
-#define ESP_LOGI(...)
-    enum { kDeviceStateStarting, kDeviceStateIdle, kDeviceStateListening };
-struct Application {
-    int state = kDeviceStateIdle, toggles = 0;
-    static Application& GetInstance() { static Application app; return app; }
-    int GetDeviceState() { return state; }
-    void ToggleChatState() { ++toggles; }
-};
-struct Button {
-    std::function<void()> click;
-    void OnClick(std::function<void()> callback) { click = callback; }
-    void OnLongPress(std::function<void()>) {}
-};
-    struct Display {
-        bool music = true;
-        bool watch = false;
-        int watch_exits = 0;
-        bool IsMusicPlayerPage() { return music; }
-        bool ExitWatchForPhysicalButton() { if (!watch) return false; watch=false; ++watch_exits; return true; }
-};
-struct TestBoard {
-    Button boot_button_;
-    Display display_storage_;
-    Display* display_ = &display_storage_;
-    bool super_power_save_ = true;
-    int wakes = 0, pairing = 0;
-    void ExitSuperPowerSave() { super_power_save_ = false; ++wakes; }
-    void EnterWifiConfigMode() { ++pairing; }
-''' + method + r'''
-};
-int main() {
-    auto& app = Application::GetInstance();
-    TestBoard board;
-    board.InitializeButtons();
-    board.boot_button_.click();
-    assert(!board.super_power_save_ && board.wakes == 1);
-    assert(app.toggles == 0); // 播放器熄屏：首次只亮屏。
-    board.boot_button_.click();
-    assert(app.toggles == 1); // 已亮屏：再次主动聆听。
-    board.display_storage_.music = false;
-    board.super_power_save_ = true;
-        board.boot_button_.click();
-        assert(board.wakes == 2 && app.toggles == 2); // 其他页面保持原规则。
-        app.state = kDeviceStateListening;
-        board.display_storage_.watch = true;
-        board.boot_button_.click();
-        assert(board.display_storage_.watch_exits == 1 && app.toggles == 2); // 对话已运行时只显露对话，不反向终止。
-        app.state = kDeviceStateStarting;
-    board.boot_button_.click();
-    assert(board.pairing == 1 && app.toggles == 2); // 原启动配网入口保持。
-}
-'''
-    cpp = tmp_path / 'boot.cc'
-    cpp.write_text(program)
-    binary = tmp_path / 'boot'
-    subprocess.run(['c++', '-std=c++17', str(cpp), '-o', str(binary)], check=True)
-    subprocess.run([str(binary)], check=True)
+def test_boot_callback_uses_shared_state_dispatch():
+    # 实际分发行为由 test_physical_buttons 的编译执行覆盖，板级只提交输入。
+    source=BOARD.read_text()
+    sampling=source[source.index('    void HandlePwrButton() {'):source.index('    void InitializePwrButton()')]
+    assert 'gpio_get_level(BOOT_BUTTON_GPIO)' in sampling
+    assert 'physical_buttons_.Poll' in sampling
+    assert 'app.HandlePhysicalButton(action)' in sampling
+    assert 'boot_button_.OnClick' not in source
 
 
 def test_player_query_reads_actual_launcher_page_under_display_lock():
     source = BOARD.read_text()
-    start = source.index('    bool IsMusicPlayerPage() {')
+    start = source.index('    bool IsMusicPlayerPage() override {')
     query = source[start:source.index('\n    }', start)]
     assert 'DisplayLockGuard lock(this)' in query
     assert 'launcher_state_.page() == YGSoulPage::kMusicPlayer' in query

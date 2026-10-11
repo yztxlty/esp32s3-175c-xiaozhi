@@ -187,7 +187,16 @@ bool WebsocketProtocol::OpenAudioChannel() {
 
     // Wait for server hello. First connect used to miss the 10s window while
     // the server warmed ASR; stay connecting instead of dropping to idle.
-    EventBits_t bits = xEventGroupWaitBits(event_group_handle_, WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT, pdTRUE, pdFALSE, pdMS_TO_TICKS(20000));
+    EventBits_t bits = 0;
+    for (int elapsed_ms = 0; elapsed_ms < 20000; elapsed_ms += 50) {
+        if (Application::GetInstance().IsPhysicalConnectCancelled()) {
+            ESP_LOGI(TAG, "Audio channel open cancelled by physical button");
+            websocket_.reset();
+            return false;
+        }
+        bits = xEventGroupWaitBits(event_group_handle_, WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT, pdTRUE, pdFALSE, pdMS_TO_TICKS(50));
+        if (bits & WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT) break;
+    }
     if (!(bits & WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT)) {
         ESP_LOGE(TAG, "Failed to receive server hello");
         websocket_.reset();

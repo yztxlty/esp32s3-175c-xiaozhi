@@ -83,7 +83,7 @@ def test_player_gate_follows_actual_page_and_explicit_entry():
     assert 'voice_session_active_ = true' in manual
     assert 'voice_session_active_' in software_wake
     assert 'ToggleChatState' not in function(board, 'static void FeatureClickCallback(')
-    assert 'app.ToggleChatState();' in function(board, 'void InitializeButtons()')
+    assert 'app.HandlePhysicalButton(action)' in function(board, 'void HandlePwrButton()')
 
 
 def test_actual_wake_and_boot_paths_obey_player_visibility(tmp_path):
@@ -144,6 +144,8 @@ using DeviceStateMachine = StateMachine;
 struct Application {
     StateMachine state_machine_;
     std::atomic_bool voice_session_active_{false}, music_player_visible_{false};
+    std::atomic_bool physical_reply_blocked_{false}, physical_connect_cancelled_{false};
+    std::atomic<unsigned> physical_reply_fences_{0};
     Protocol protocol_storage_;
     Protocol* protocol_ = &protocol_storage_;
     Audio audio_service_;
@@ -156,6 +158,7 @@ struct Application {
     void HandleWakeWordDetectedEvent();
     void EnterConversationListening(const char*);
     void SetListeningMode(ListeningMode);
+    void EnterStandby() {voice_session_active_=false;}
     ListeningMode GetDefaultListeningMode() { return kListeningModeAutoStop; }
     void ListenForPairingCommand() {}
     bool IsVoiceDismissCommand(const char*) { return false; }
