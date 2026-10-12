@@ -1939,45 +1939,50 @@ public:
             fclose(file);
             return false;
         }
-        void* data = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        if (data == nullptr || fread(data, 1, size, file) != static_cast<size_t>(size)) {
-            ESP_LOGW(TAG, "Role image read failed: bytes=%ld freePsram=%u largestPsram=%u", size, static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)), static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM)));
-            if (data != nullptr) heap_caps_free(data);
-            fclose(file);
-            return false;
-        }
-        fclose(file);
+        void* data = nullptr;
         if (format != nullptr && strcmp(format, "eaf") == 0) {
             try {
-                auto asset = std::make_unique<LvglRawImage>(data, static_cast<size_t>(size));
                 DisplayLockGuard lock(this);
                 if (!lock) {
-                    heap_caps_free(data);
+                    fclose(file);
                     return false;
                 }
                 if (ygsoul_role_animation_ != nullptr) {
                     const auto frame = static_cast<const lv_img_dsc_t*>(lv_image_get_src(ygsoul_role_animation_));
                     if (frame == nullptr || frame->data == nullptr) {
                         ESP_LOGW(TAG, "Role animation previous frame unavailable");
-                        heap_caps_free(data);
+                        fclose(file);
                         return false;
                     }
-                    auto pixels = heap_caps_malloc(frame->data_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                    std::unique_ptr<void, decltype(&heap_caps_free)> pixels(
+                        heap_caps_malloc(frame->data_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT), &heap_caps_free);
                     if (pixels == nullptr) {
                         ESP_LOGW(TAG, "Role animation frame copy failed: bytes=%u freePsram=%u largestPsram=%u", static_cast<unsigned>(frame->data_size), static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)), static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM)));
-                        heap_caps_free(data);
+                        fclose(file);
                         return false;
                     }
-                    memcpy(pixels, frame->data, frame->data_size);
+                    memcpy(pixels.get(), frame->data, frame->data_size);
                     ygsoul_companion_ = std::make_unique<LvglAllocatedImage>(
-                        pixels, frame->data_size, frame->header.w, frame->header.h,
+                        pixels.get(), frame->data_size, frame->header.w, frame->header.h,
                         frame->header.stride, LV_COLOR_FORMAT_RGB565);
+                    pixels.release();
                     lv_image_set_src(ygsoul_image_, ygsoul_companion_->image_dsc());
                     lv_image_set_scale(ygsoul_image_, lv_image_get_scale(ygsoul_role_animation_));
                     lv_obj_center(ygsoul_image_);
                     lv_obj_remove_flag(ygsoul_image_, LV_OBJ_FLAG_HIDDEN);
                 }
                 StopRoleAnimation();
+                data = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                if (data == nullptr || fread(data, 1, size, file) != static_cast<size_t>(size)) {
+                    ESP_LOGW(TAG, "Role image read failed: bytes=%ld freePsram=%u largestPsram=%u", size, static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)), static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM)));
+                    if (data != nullptr) heap_caps_free(data);
+                    fclose(file);
+                    file = nullptr;
+                    return false;
+                }
+                fclose(file);
+                file = nullptr;
+                auto asset = std::make_unique<LvglRawImage>(data, static_cast<size_t>(size));
                 auto animation = lv_eaf_create(lv_screen_active());
                 lv_obj_add_flag(animation, LV_OBJ_FLAG_HIDDEN);
                 lv_eaf_set_src(animation, asset->image_dsc());
@@ -2000,14 +2005,25 @@ public:
                 lv_obj_center(ygsoul_role_animation_);
                 custom_role_image_ = true;
                 lv_obj_add_flag(ygsoul_image_, LV_OBJ_FLAG_HIDDEN);
+                lv_image_set_src(ygsoul_image_, nullptr);
+                ygsoul_companion_.reset();
                 ShowUpdatedRoleImage();
                 return true;
             } catch (...) {
                 ESP_LOGW(TAG, "Role animation allocation exception");
+                if (file != nullptr) fclose(file);
                 heap_caps_free(data);
                 return false;
             }
         }
+        data = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (data == nullptr || fread(data, 1, size, file) != static_cast<size_t>(size)) {
+            ESP_LOGW(TAG, "Role image read failed: bytes=%ld freePsram=%u largestPsram=%u", size, static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)), static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM)));
+            if (data != nullptr) heap_caps_free(data);
+            fclose(file);
+            return false;
+        }
+        fclose(file);
         uint8_t* decoded_data = nullptr;
         size_t decoded_size = 0;
         size_t decoded_width = 0;

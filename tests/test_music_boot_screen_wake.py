@@ -51,7 +51,8 @@ struct lv_img_dsc_t { struct { int w=1, h=1, stride=2, cf=1; } header; const uin
 inline int decoders=0, decoder_limit=1;
 inline bool frozen_visible=false;
 inline bool paused=false, foreground=false;
-inline void* heap_caps_malloc(size_t size,int) { return std::malloc(size); }
+inline bool fragmented=false;
+inline void* heap_caps_malloc(size_t size,int) { return fragmented && decoders>0 && size>2 ? nullptr : std::malloc(size); }
 inline void heap_caps_free(void* p) { std::free(p); }
 inline void lv_image_set_src(void*, const void*) {}
 inline void lv_obj_clear_flag(void*,int) {}
@@ -127,13 +128,17 @@ int main(int argc,char** argv) {
     Application::GetInstance().state=kDeviceStateIdle;
     assert(starting.SetRoleImage(argv[1],"eaf"));
     assert(starting.ygsoul_role_animation_!=nullptr);
+    fragmented=true;
     assert(starting.SetRoleImage(argv[1],"eaf"));
-    assert(decoders==1);
+    assert(decoders==1 && !starting.ygsoul_companion_);
+    for (int i=0;i<32;++i) assert(starting.SetRoleImage(argv[1],"eaf"));
+    assert(decoders==1 && !starting.ygsoul_companion_);
     const int stops=starting.stopped;
     eaf_loaded=false;
     assert(!starting.SetRoleImage(argv[1],"eaf"));
     assert(starting.ygsoul_role_animation_==nullptr && starting.stopped>stops && frozen_visible);
     assert(starting.ygsoul_companion_ && static_cast<uint8_t*>(starting.ygsoul_companion_->data)[0]==0x55);
+    fragmented=false;
     decoder_limit=100;
     eaf_loaded=true;
     for (const char* format : {"default", "jpg", "eaf"}) {
