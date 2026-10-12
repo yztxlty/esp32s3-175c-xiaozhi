@@ -43,23 +43,27 @@ def test_actual_role_image_updates_preserve_music_player(tmp_path):
 constexpr int MALLOC_CAP_SPIRAM=1, MALLOC_CAP_8BIT=2, ESP_OK=0;
 constexpr int DISPLAY_WIDTH=466, DISPLAY_HEIGHT=466, LV_COLOR_FORMAT_RGB565=1, LV_OBJ_FLAG_HIDDEN=1;
 using esp_err_t=int;
-struct lv_img_dsc_t { struct { int w=1, h=1; } header; };
+struct lv_img_dsc_t { struct { int w=1, h=1, stride=2, cf=1; } header; const uint8_t* data=nullptr; unsigned data_size=2; };
+inline int decoders=0, decoder_limit=1;
+inline bool frozen_visible=false;
 inline bool paused=false, foreground=false;
 inline void* heap_caps_malloc(size_t size,int) { return std::malloc(size); }
 inline void heap_caps_free(void* p) { std::free(p); }
 inline void lv_image_set_src(void*, const void*) {}
 inline void lv_obj_clear_flag(void*,int) {}
 inline void lv_obj_add_flag(void*,int) {}
+inline void lv_obj_remove_flag(void*,int) {frozen_visible=true;}
 inline void lv_obj_center(void*) {}
 inline void lv_image_set_scale(void*,unsigned) {}
+inline unsigned lv_image_get_scale(void*) {return 256;}
 inline void* lv_screen_active() { return nullptr; }
-inline void* lv_eaf_create(void*) { return reinterpret_cast<void*>(4); }
+inline void* lv_eaf_create(void*) { ++decoders; return reinterpret_cast<void*>(4); }
 inline void lv_eaf_set_src(void*,const void*) {}
 inline void lv_eaf_set_loop_count(void*,int) {}
 inline bool eaf_loaded=true;
-inline bool lv_eaf_is_loaded(void*) { return eaf_loaded; }
-inline void lv_obj_delete(void*) {}
-inline const void* lv_image_get_src(void*) { static lv_img_dsc_t image; return &image; }
+inline bool lv_eaf_is_loaded(void*) { return eaf_loaded && decoders<=decoder_limit; }
+inline void lv_obj_delete(void*) {--decoders;}
+inline const void* lv_image_get_src(void*) { static uint8_t pixels[]={0x55,0xaa};static lv_img_dsc_t image;image.data=pixels;return &image; }
 inline void lv_eaf_pause(void*) { paused=true; }
 inline void lv_obj_move_foreground(void*) { foreground=true; }
 inline int jpeg_to_image(const uint8_t*,size_t,uint8_t** data,size_t* size,size_t* width,size_t* height,size_t* stride) {
@@ -103,7 +107,7 @@ struct TestDisplay {
     ~TestDisplay() { std::free(ygsoul_role_animation_bytes_); }
     bool IsSetupUICalled() { return true; }
     std::unique_ptr<LvglAllocatedImage> LoadYGSoulAsset(const char*) { return std::make_unique<LvglAllocatedImage>(); }
-    void StopRoleAnimation() { ++stopped; ygsoul_role_animation_=nullptr; }
+    void StopRoleAnimation() { ++stopped; if(ygsoul_role_animation_)lv_obj_delete(ygsoul_role_animation_); ygsoul_role_animation_=nullptr;std::free(ygsoul_role_animation_bytes_);ygsoul_role_animation_bytes_=nullptr; }
     void StopYGSoulSpeakingAnimation() {}
     void ShowYGSoulCompanion() { ++companion_shown; }
     void HideLauncher() { ++hidden; ShowYGSoulCompanion(); }
@@ -119,11 +123,14 @@ int main(int argc,char** argv) {
     Application::GetInstance().state=kDeviceStateIdle;
     assert(starting.SetRoleImage(argv[1],"eaf"));
     assert(starting.ygsoul_role_animation_!=nullptr);
-    const auto previous=starting.ygsoul_role_animation_;
+    assert(starting.SetRoleImage(argv[1],"eaf"));
+    assert(decoders==1);
     const int stops=starting.stopped;
     eaf_loaded=false;
     assert(!starting.SetRoleImage(argv[1],"eaf"));
-    assert(starting.ygsoul_role_animation_==previous && starting.stopped==stops);
+    assert(starting.ygsoul_role_animation_==nullptr && starting.stopped>stops && frozen_visible);
+    assert(starting.ygsoul_companion_ && static_cast<uint8_t*>(starting.ygsoul_companion_->data)[0]==0x55);
+    decoder_limit=100;
     eaf_loaded=true;
     for (const char* format : {"default", "jpg", "eaf"}) {
         TestDisplay display;

@@ -1953,6 +1953,27 @@ public:
                     heap_caps_free(data);
                     return false;
                 }
+                if (ygsoul_role_animation_ != nullptr) {
+                    const auto frame = static_cast<const lv_img_dsc_t*>(lv_image_get_src(ygsoul_role_animation_));
+                    if (frame == nullptr || frame->data == nullptr) {
+                        heap_caps_free(data);
+                        return false;
+                    }
+                    auto pixels = heap_caps_malloc(frame->data_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                    if (pixels == nullptr) {
+                        heap_caps_free(data);
+                        return false;
+                    }
+                    memcpy(pixels, frame->data, frame->data_size);
+                    ygsoul_companion_ = std::make_unique<LvglAllocatedImage>(
+                        pixels, frame->data_size, frame->header.w, frame->header.h,
+                        frame->header.stride, LV_COLOR_FORMAT_RGB565);
+                    lv_image_set_src(ygsoul_image_, ygsoul_companion_->image_dsc());
+                    lv_image_set_scale(ygsoul_image_, lv_image_get_scale(ygsoul_role_animation_));
+                    lv_obj_center(ygsoul_image_);
+                    lv_obj_remove_flag(ygsoul_image_, LV_OBJ_FLAG_HIDDEN);
+                }
+                StopRoleAnimation();
                 auto animation = lv_eaf_create(lv_screen_active());
                 lv_obj_add_flag(animation, LV_OBJ_FLAG_HIDDEN);
                 lv_eaf_set_src(animation, asset->image_dsc());
@@ -1962,7 +1983,6 @@ public:
                     heap_caps_free(data);
                     return false;
                 }
-                StopRoleAnimation();
                 ygsoul_role_animation_bytes_ = data;
                 ygsoul_role_animation_asset_ = std::move(asset);
                 ygsoul_role_animation_ = animation;
