@@ -77,3 +77,13 @@ def test_boot_images_cover_round_screen_and_theme_keeps_black():
     theme=source[source.index('    virtual void SetTheme('):]
     assert 'if (showing_boot_logo_)' in theme
     assert 'lv_obj_set_style_bg_color(container_, lv_color_black(), 0)' in theme
+
+
+def test_panel_stays_dark_until_boot_frame_is_drawn():
+    source=(BOARD/'esp32-s3-touch-amoled-1.75.cc').read_text()
+    assert '{0x51, (uint8_t[]){0x00}, 1, 0}' in source
+    init=source[source.index('    void InitializeDisplay()'):source.index('    void InitializeTouch()')]
+    assert 'RestoreBrightness()' not in init
+    setup=source[source.index('    virtual void SetupUI()'):source.index('    bool OpenMediaMenu(')]
+    ready = setup[setup.index('ShowYGSoulBootLogo(true)'):]
+    assert ready.index('lv_refr_now(display_)') < ready.index('RestoreBrightness()')

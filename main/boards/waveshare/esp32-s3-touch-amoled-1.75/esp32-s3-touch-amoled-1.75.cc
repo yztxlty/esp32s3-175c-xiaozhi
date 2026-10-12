@@ -220,7 +220,7 @@ static const co5300_lcd_init_cmd_t vendor_specific_init[] = {
     {0x3A, (uint8_t[]){0x55}, 1, 0},
     {0x35, (uint8_t[]){0x00}, 1, 0},
     {0x53, (uint8_t[]){0x20}, 1, 0},
-    {0x51, (uint8_t[]){0xFF}, 1, 0},
+    {0x51, (uint8_t[]){0x00}, 1, 0},
     {0x63, (uint8_t[]){0xFF}, 1, 0},
     {0x2A, (uint8_t[]){0x00, 0x06, 0x01, 0xD7}, 4, 0},
     {0x2B, (uint8_t[]){0x00, 0x00, 0x01, 0xD1}, 4, 600},
@@ -1688,6 +1688,8 @@ public:
             showing_boot_logo_ = false;
             ApplyYGSoulOverlayStyle();
             lv_display_add_event_cb(display_, rounder_event_cb, LV_EVENT_INVALIDATE_AREA, NULL);
+            lv_refr_now(display_);
+            Board::GetInstance().GetBacklight()->RestoreBrightness();
             return;
         }
         ygsoul_image_ = lv_image_create(lv_screen_active());
@@ -1710,6 +1712,8 @@ public:
         ShowYGSoulBootLogo(true);
         CreateLauncher();
         lv_display_add_event_cb(display_, rounder_event_cb, LV_EVENT_INVALIDATE_AREA, NULL);
+        lv_refr_now(display_);
+        Board::GetInstance().GetBacklight()->RestoreBrightness();
     }
 
     bool OpenMediaMenu(const char* menu, bool player = false) override {
@@ -2294,7 +2298,6 @@ private:
         display_ = new CustomLcdDisplay(panel_io, panel,
                                         DISPLAY_WIDTH, DISPLAY_HEIGHT, DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
         backlight_ = new CustomBacklight(panel_io);
-        backlight_->RestoreBrightness();
     }
 
     void InitializeTouch() {
