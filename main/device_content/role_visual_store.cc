@@ -190,7 +190,9 @@ void RoleVisualStore::LoadActive(bool restore_animations) {
     }
     Settings settings("companion", false);
     const std::string slot = settings.GetString("active_slot");
-    if (!slot.empty()) {
+    if (slot.empty()) {
+        Board::GetInstance().GetDisplay()->SetRoleImage("");
+    } else {
         const std::string format = settings.GetString("active_fmt", "jpg");
         Board::GetInstance().GetDisplay()->SetRoleImage(SlotPath(slot, format).c_str(), format.c_str());
     }

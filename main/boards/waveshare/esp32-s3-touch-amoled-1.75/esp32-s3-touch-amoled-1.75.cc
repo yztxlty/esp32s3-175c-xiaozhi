@@ -61,14 +61,6 @@ static constexpr uint32_t PWR_BUTTON_INPUT_MASK = IO_EXPANDER_PIN_NUM_4;
 // boards and the conversation state machine keep their existing behavior.
 static constexpr uint32_t YGSOUL_UI_BACKGROUND = 0xF4EFF9;
 static constexpr uint32_t YGSOUL_UI_TEXT = 0x4B355E;
-static constexpr uint8_t YGSOUL_MOUTH_CLOSED = 0;
-static constexpr int32_t YGSOUL_MOUTH_X = 119;
-static constexpr int32_t YGSOUL_MOUTH_Y = 116;
-static constexpr uint32_t YGSOUL_MOUTH_FRAME_DURATION_MS[] = {140, 120, 140};
-static constexpr uint8_t YGSOUL_MOUTH_FRAME_COUNT = 3;
-static_assert(
-    YGSOUL_MOUTH_FRAME_COUNT ==
-    sizeof(YGSOUL_MOUTH_FRAME_DURATION_MS) / sizeof(YGSOUL_MOUTH_FRAME_DURATION_MS[0]));
 
 class Pmic : public Axp2101 {
 public:
@@ -282,7 +274,6 @@ private:
     uint8_t music_index_ = 0;
     std::unique_ptr<MusicClient> music_client_;
     bool showing_boot_logo_ = true;
-    bool ygsoul_mouth_speaking_ = false;
     bool ygsoul_chat_message_is_system_ = true;
     bool ygsoul_assets_ready_ = false;
     bool custom_role_image_ = false;
@@ -291,12 +282,8 @@ private:
     void* ygsoul_role_animation_bytes_ = nullptr;
     lv_obj_t* ygsoul_role_animation_ = nullptr;
     std::unique_ptr<LvglImage> ygsoul_music_cover_;
-    std::array<std::unique_ptr<LvglImage>, YGSOUL_MOUTH_FRAME_COUNT> ygsoul_mouth_frames_;
     lv_obj_t* ygsoul_image_ = nullptr;
-    lv_obj_t* ygsoul_mouth_image_ = nullptr;
     lv_obj_t* ygsoul_boot_image_ = nullptr;
-    lv_timer_t* ygsoul_mouth_timer_ = nullptr;
-    uint8_t ygsoul_mouth_frame_ = YGSOUL_MOUTH_CLOSED;
 
     static void SetPanelY(void* object, int32_t value) {
         lv_obj_set_y(static_cast<lv_obj_t*>(object), value);
@@ -1540,20 +1527,9 @@ private:
     }
 
     bool LoadYGSoulAssets() {
-        auto companion = LoadYGSoulAsset("ygsoul_companion_nomouth.cbin");
         auto music_cover = LoadYGSoulAsset("ygsoul_music_cover.cbin");
-        std::array<std::unique_ptr<LvglImage>, YGSOUL_MOUTH_FRAME_COUNT> mouths;
-        mouths[0] = LoadYGSoulAsset("ygsoul_mouth_1.cbin");
-        mouths[1] = LoadYGSoulAsset("ygsoul_mouth_2.cbin");
-        mouths[2] = LoadYGSoulAsset("ygsoul_mouth_3.cbin");
-        if (companion == nullptr || music_cover == nullptr ||
-            mouths[0] == nullptr || mouths[1] == nullptr || mouths[2] == nullptr) {
-            ESP_LOGE(TAG, "YGSoul assets are incomplete; using the lightweight display fallback");
-            return false;
-        }
-        ygsoul_companion_ = std::move(companion);
+        if (!music_cover) return false;
         ygsoul_music_cover_ = std::move(music_cover);
-        ygsoul_mouth_frames_ = std::move(mouths);
         ygsoul_assets_ready_ = true;
         ESP_LOGI(TAG, "Loaded all YGSoul CBin assets from the assets partition");
         return true;
@@ -1600,58 +1576,6 @@ private:
         ApplyYGSoulOverlayStyle();
     }
 
-    void SetYGSoulMouthFrame(uint8_t frame) {
-        if (!ygsoul_assets_ready_ || ygsoul_mouth_image_ == nullptr) {
-            return;
-        }
-        ygsoul_mouth_frame_ = frame % YGSOUL_MOUTH_FRAME_COUNT;
-        lv_image_set_src(
-            ygsoul_mouth_image_,
-            ygsoul_mouth_frames_[ygsoul_mouth_frame_]->image_dsc());
-    }
-
-    static void YGSoulMouthTimerCallback(lv_timer_t* timer) {
-        auto self = static_cast<CustomLcdDisplay*>(lv_timer_get_user_data(timer));
-        if (self == nullptr || !self->ygsoul_mouth_speaking_) {
-            return;
-        }
-        const uint8_t next_frame =
-            (self->ygsoul_mouth_frame_ + 1) % YGSOUL_MOUTH_FRAME_COUNT;
-        self->SetYGSoulMouthFrame(next_frame);
-        lv_timer_set_period(timer, YGSOUL_MOUTH_FRAME_DURATION_MS[next_frame]);
-    }
-
-    void StartYGSoulSpeakingAnimation() {
-        if (custom_role_image_ || ygsoul_mouth_image_ == nullptr || ygsoul_mouth_speaking_) {
-            return;
-        }
-        SetYGSoulMouthFrame(YGSOUL_MOUTH_CLOSED);
-        if (ygsoul_mouth_timer_ == nullptr) {
-            ygsoul_mouth_timer_ = lv_timer_create(
-                YGSoulMouthTimerCallback,
-                YGSOUL_MOUTH_FRAME_DURATION_MS[YGSOUL_MOUTH_CLOSED],
-                this);
-            if (ygsoul_mouth_timer_ == nullptr) {
-                ESP_LOGE(TAG, "Failed to create YGSoul mouth timer");
-                return;
-            }
-        }
-        ygsoul_mouth_speaking_ = true;
-        lv_timer_set_period(
-            ygsoul_mouth_timer_,
-            YGSOUL_MOUTH_FRAME_DURATION_MS[YGSOUL_MOUTH_CLOSED]);
-        lv_timer_reset(ygsoul_mouth_timer_);
-        lv_timer_resume(ygsoul_mouth_timer_);
-    }
-
-    void StopYGSoulSpeakingAnimation() {
-        ygsoul_mouth_speaking_ = false;
-        if (ygsoul_mouth_timer_ != nullptr) {
-            lv_timer_pause(ygsoul_mouth_timer_);
-        }
-        SetYGSoulMouthFrame(YGSOUL_MOUTH_CLOSED);
-    }
-
     void StopRoleAnimation() {
         if (ygsoul_role_animation_ != nullptr) {
             lv_obj_delete(ygsoul_role_animation_);
@@ -1680,15 +1604,8 @@ private:
         } else {
             lv_obj_remove_flag(ygsoul_image_, LV_OBJ_FLAG_HIDDEN);
         }
-        if (custom_role_image_) {
-            lv_obj_add_flag(ygsoul_mouth_image_, LV_OBJ_FLAG_HIDDEN);
-        } else {
-            lv_obj_remove_flag(ygsoul_mouth_image_, LV_OBJ_FLAG_HIDDEN);
-        }
         lv_obj_add_flag(ygsoul_boot_image_, LV_OBJ_FLAG_HIDDEN);
-        if (!ygsoul_mouth_speaking_) {
-            SetYGSoulMouthFrame(YGSOUL_MOUTH_CLOSED);
-        }
+
         RaiseYGSoulChrome();
         ApplyYGSoulOverlayStyle();
     }
@@ -1699,7 +1616,6 @@ private:
         }
 
         showing_boot_logo_ = true;
-        StopYGSoulSpeakingAnimation();
         lv_obj_add_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(emoji_label_, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(status_label_, LV_OBJ_FLAG_HIDDEN);
@@ -1708,7 +1624,6 @@ private:
             lv_eaf_pause(ygsoul_role_animation_);
             lv_obj_add_flag(ygsoul_role_animation_, LV_OBJ_FLAG_HIDDEN);
         }
-        lv_obj_add_flag(ygsoul_mouth_image_, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(ygsoul_boot_image_, LV_OBJ_FLAG_HIDDEN);
         RaiseYGSoulChrome();
         ApplyYGSoulOverlayStyle();
@@ -1761,17 +1676,8 @@ public:
             return;
         }
         ygsoul_image_ = lv_image_create(lv_screen_active());
-        lv_image_set_src(ygsoul_image_, ygsoul_companion_->image_dsc());
         lv_obj_center(ygsoul_image_);
         lv_obj_add_flag(ygsoul_image_, LV_OBJ_FLAG_HIDDEN);
-        ygsoul_mouth_image_ = lv_image_create(lv_screen_active());
-        lv_image_set_src(
-            ygsoul_mouth_image_,
-            ygsoul_mouth_frames_[YGSOUL_MOUTH_CLOSED]->image_dsc());
-        lv_obj_align_to(
-            ygsoul_mouth_image_, ygsoul_image_, LV_ALIGN_TOP_LEFT,
-            YGSOUL_MOUTH_X, YGSOUL_MOUTH_Y);
-        lv_obj_add_flag(ygsoul_mouth_image_, LV_OBJ_FLAG_HIDDEN);
         ygsoul_boot_image_ = lv_image_create(lv_screen_active());
         lv_image_set_src(ygsoul_boot_image_, &ygsoul_boot_lvgl);
         lv_obj_center(ygsoul_boot_image_);
@@ -1904,11 +1810,6 @@ public:
             return;
         }
         ShowYGSoulCompanion();
-        if (Application::GetInstance().GetDeviceState() == kDeviceStateSpeaking) {
-            StartYGSoulSpeakingAnimation();
-        } else {
-            StopYGSoulSpeakingAnimation();
-        }
     }
 
     void ShowUpdatedRoleImage() {
@@ -1977,8 +1878,6 @@ public:
             return false;
         }
         if (path[0] == '\0') {
-            auto image = LoadYGSoulAsset("ygsoul_companion_nomouth.cbin");
-            if (!image) return false;
             DisplayLockGuard lock(this);
             if (!lock) return false;
             StopRoleAnimation();
@@ -1987,13 +1886,9 @@ public:
                 launcher_state_.Home();
                 HideLauncher();
             }
-            StopYGSoulSpeakingAnimation();
-            ygsoul_companion_ = std::move(image);
+            lv_image_set_src(ygsoul_image_, nullptr);
+            ygsoul_companion_.reset();
             custom_role_image_ = false;
-            lv_image_set_src(ygsoul_image_, ygsoul_companion_->image_dsc());
-            if (ygsoul_mouth_image_ != nullptr) {
-                lv_obj_clear_flag(ygsoul_mouth_image_, LV_OBJ_FLAG_HIDDEN);
-            }
             ShowUpdatedRoleImage();
             return true;
         }
@@ -2042,7 +1937,6 @@ public:
                 lv_obj_center(ygsoul_role_animation_);
                 custom_role_image_ = true;
                 lv_obj_add_flag(ygsoul_image_, LV_OBJ_FLAG_HIDDEN);
-                lv_obj_add_flag(ygsoul_mouth_image_, LV_OBJ_FLAG_HIDDEN);
                 ShowUpdatedRoleImage();
                 return true;
             } catch (...) {
@@ -2076,12 +1970,10 @@ public:
                 launcher_state_.Home();
                 HideLauncher();
             }
-            StopYGSoulSpeakingAnimation();
             ygsoul_companion_ = std::move(image);
             custom_role_image_ = true;
             lv_image_set_src(ygsoul_image_, ygsoul_companion_->image_dsc());
             lv_obj_center(ygsoul_image_);
-            lv_obj_add_flag(ygsoul_mouth_image_, LV_OBJ_FLAG_HIDDEN);
             ShowUpdatedRoleImage();
             return true;
         } catch (...) {
@@ -2094,15 +1986,7 @@ public:
         LcdDisplay::SetStatus(status);
         const auto device_state = Application::GetInstance().GetDeviceState();
         if (music_client_) music_client_->SetBusy(device_state != kDeviceStateIdle);
-        const bool speaking = device_state == kDeviceStateSpeaking;
-        if (IsSetupUICalled() && !showing_boot_logo_) {
-            DisplayLockGuard lock(this);
-            if (speaking) {
-                StartYGSoulSpeakingAnimation();
-            } else {
-                StopYGSoulSpeakingAnimation();
-            }
-        }
+
     }
 
     virtual void SetChatMessage(const char* role, const char* content) override {

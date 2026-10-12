@@ -485,7 +485,7 @@ int main(int argc,char**) {
         store.items_.clear();store.Resume();assert(visible=="photo.jpg");
     } else if(argc==2) {
         store.Show("idle");applying=true;
-        assert(!store.Show("speaking"));applying=false;
+        assert(!store.Show("speaking"));assert(visible=="photo.jpg");applying=false;
         store.Resume();assert(visible=="speak.eaf");
     } else {
         store.Show("idle");

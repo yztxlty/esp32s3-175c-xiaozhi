@@ -15,19 +15,7 @@ BOARD_DIR = ROOT / "main/boards/waveshare/esp32-s3-touch-amoled-1.75"
 OUTPUT_DIR = BOARD_DIR / "assets/cbin"
 SOURCE_DIR = BOARD_DIR / "assets/source_arrays"
 
-ASSETS = {
-    "ygsoul_companion_nomouth": (
-        "ygsoul_companion_nomouth.c",
-        "ygsoul_companion_nomouth_map",
-        0x14,
-        280,
-        280,
-        560,
-    ),
-    "ygsoul_mouth_1": ("ygsoul_mouth_1.c", "ygsoul_mouth_1_map", 0x14, 38, 29, 76),
-    "ygsoul_mouth_2": ("ygsoul_mouth_2.c", "ygsoul_mouth_2_map", 0x14, 38, 29, 76),
-    "ygsoul_mouth_3": ("ygsoul_mouth_3.c", "ygsoul_mouth_3_map", 0x14, 38, 29, 76),
-}
+ASSETS = {}
 
 PNG_ASSETS = {
     "ygsoul_music_cover": ("ygsoul_music_cover.png", 190, 190),

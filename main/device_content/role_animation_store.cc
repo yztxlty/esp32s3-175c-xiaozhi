@@ -597,7 +597,11 @@ bool RoleAnimationStore::Apply(const cJSON* params, const std::string& request_i
 bool RoleAnimationStore::Show(const std::string& action_code) {
     std::lock_guard<std::recursive_mutex> state_lock(state_mutex_);
     requested_action_ = action_code;
-    if (IsApplying()) return false;
+    if (IsApplying()) {
+        current_action_.clear();
+        RoleVisualStore::GetInstance().LoadActive(false);
+        return false;
+    }
     for (const auto& candidate : {action_code, std::string("idle")}) {
         const auto item = std::find_if(items_.begin(), items_.end(), [&](const Item& value) {
             return value.action_code == candidate;

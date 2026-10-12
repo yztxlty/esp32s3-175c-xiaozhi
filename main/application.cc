@@ -1129,6 +1129,7 @@ void Application::HandleCustomMessage(const cJSON* root) {
             const bool restore_low_power = GetDeviceState() == kDeviceStateIdle;
             board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
             board.GetDisplay()->PrepareGalleryDownload();
+            RoleVisualStore::GetInstance().LoadActive(false);
             succeeded = RoleAnimationStore::GetInstance().Apply(params, request_id->valuestring,
             [this, request_id](int percent, const char* stage) {
                 if (management_client_ == nullptr || !management_client_->IsConnected()) return;
