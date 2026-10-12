@@ -1929,6 +1929,7 @@ public:
         }
         FILE* file = fopen(path, "rb");
         if (file == nullptr || fseek(file, 0, SEEK_END) != 0) {
+            ESP_LOGW(TAG, "Role image open failed: errno=%d path=%s", errno, path);
             if (file != nullptr) fclose(file);
             return false;
         }
@@ -1940,6 +1941,7 @@ public:
         }
         void* data = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (data == nullptr || fread(data, 1, size, file) != static_cast<size_t>(size)) {
+            ESP_LOGW(TAG, "Role image read failed: bytes=%ld freePsram=%u largestPsram=%u", size, static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)), static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM)));
             if (data != nullptr) heap_caps_free(data);
             fclose(file);
             return false;
@@ -1956,11 +1958,13 @@ public:
                 if (ygsoul_role_animation_ != nullptr) {
                     const auto frame = static_cast<const lv_img_dsc_t*>(lv_image_get_src(ygsoul_role_animation_));
                     if (frame == nullptr || frame->data == nullptr) {
+                        ESP_LOGW(TAG, "Role animation previous frame unavailable");
                         heap_caps_free(data);
                         return false;
                     }
                     auto pixels = heap_caps_malloc(frame->data_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
                     if (pixels == nullptr) {
+                        ESP_LOGW(TAG, "Role animation frame copy failed: bytes=%u freePsram=%u largestPsram=%u", static_cast<unsigned>(frame->data_size), static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)), static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM)));
                         heap_caps_free(data);
                         return false;
                     }
@@ -1979,6 +1983,7 @@ public:
                 lv_eaf_set_src(animation, asset->image_dsc());
                 lv_eaf_set_loop_count(animation, -1);
                 if (!lv_eaf_is_loaded(animation)) {
+                    ESP_LOGW(TAG, "Role animation decode failed: bytes=%ld freePsram=%u largestPsram=%u", size, static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)), static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM)));
                     lv_obj_delete(animation);
                     heap_caps_free(data);
                     return false;
@@ -1998,6 +2003,7 @@ public:
                 ShowUpdatedRoleImage();
                 return true;
             } catch (...) {
+                ESP_LOGW(TAG, "Role animation allocation exception");
                 heap_caps_free(data);
                 return false;
             }

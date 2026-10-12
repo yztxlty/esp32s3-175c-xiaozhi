@@ -40,6 +40,10 @@ def test_actual_role_image_updates_preserve_music_player(tmp_path):
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+
+#define ESP_LOGW(...)
+inline unsigned heap_caps_get_free_size(int){return 1000000;}
+inline unsigned heap_caps_get_largest_free_block(int){return 1000000;}
 constexpr int MALLOC_CAP_SPIRAM=1, MALLOC_CAP_8BIT=2, ESP_OK=0;
 constexpr int DISPLAY_WIDTH=466, DISPLAY_HEIGHT=466, LV_COLOR_FORMAT_RGB565=1, LV_OBJ_FLAG_HIDDEN=1;
 using esp_err_t=int;
