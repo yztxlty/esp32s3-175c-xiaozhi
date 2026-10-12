@@ -1696,12 +1696,16 @@ public:
         ygsoul_boot_image_ = lv_image_create(lv_screen_active());
         ygsoul_boot_last_ = LoadYGSoulAsset("ygsoul_boot_last.cbin");
         if (ygsoul_boot_last_) lv_image_set_src(ygsoul_boot_image_, ygsoul_boot_last_->image_dsc());
+        const uint32_t boot_scale = std::max((DISPLAY_WIDTH * 256U + 359U) / 360U,
+                                             (DISPLAY_HEIGHT * 256U + 359U) / 360U);
+        lv_image_set_scale(ygsoul_boot_image_, boot_scale);
         lv_obj_center(ygsoul_boot_image_);
         ygsoul_boot_animation_ = lv_gif_create(lv_screen_active());
         lv_gif_set_color_format(ygsoul_boot_animation_, LV_COLOR_FORMAT_RGB565);
         lv_gif_set_src(ygsoul_boot_animation_, &ygsoul_boot_gif);
         lv_gif_set_loop_count(ygsoul_boot_animation_, 1);
         ESP_LOGI(TAG, "Boot GIF loaded=%d frames=10 duration=3500ms", lv_gif_is_loaded(ygsoul_boot_animation_));
+        lv_image_set_scale(ygsoul_boot_animation_, boot_scale);
         lv_obj_center(ygsoul_boot_animation_);
         ShowYGSoulBootLogo(true);
         CreateLauncher();
@@ -1899,7 +1903,11 @@ public:
         if (path == nullptr || !IsSetupUICalled() || ygsoul_image_ == nullptr) {
             return false;
         }
-        if (showing_boot_logo_ && format != nullptr && strcmp(format, "eaf") == 0) return false;
+        if (showing_boot_logo_ && format != nullptr && strcmp(format, "eaf") == 0) {
+            const auto state = Application::GetInstance().GetDeviceState();
+            if (state == kDeviceStateStarting || state == kDeviceStateWifiConfiguring ||
+                state == kDeviceStateActivating) return false;
+        }
         if (path[0] == '\0') {
             DisplayLockGuard lock(this);
             if (!lock) return false;
@@ -2032,6 +2040,10 @@ public:
         LcdDisplay::SetTheme(theme);
         if (IsSetupUICalled()) {
             DisplayLockGuard lock(this);
+            if (showing_boot_logo_) {
+                lv_obj_set_style_bg_color(lv_screen_active(), lv_color_black(), 0);
+                lv_obj_set_style_bg_color(container_, lv_color_black(), 0);
+            }
             ApplyYGSoulOverlayStyle();
         }
     }

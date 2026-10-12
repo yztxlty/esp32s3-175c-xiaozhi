@@ -67,3 +67,13 @@ d.ShowYGSoulBootLogo();assert(!d.still.hidden&&d.animation.hidden&&d.animation.p
     program=tmp_path/'boot.cc';binary=tmp_path/'boot';program.write_text(host)
     subprocess.run(['c++','-std=c++17',str(program),'-o',str(binary)],check=True)
     subprocess.run([str(binary)],check=True)
+
+
+def test_boot_images_cover_round_screen_and_theme_keeps_black():
+    source=(BOARD/'esp32-s3-touch-amoled-1.75.cc').read_text()
+    for obj in ('ygsoul_boot_image_', 'ygsoul_boot_animation_'):
+        assert f'lv_image_set_scale({obj}, boot_scale)' in source
+    assert '(DISPLAY_WIDTH * 256U + 359U) / 360U' in source
+    theme=source[source.index('    virtual void SetTheme('):]
+    assert 'if (showing_boot_logo_)' in theme
+    assert 'lv_obj_set_style_bg_color(container_, lv_color_black(), 0)' in theme

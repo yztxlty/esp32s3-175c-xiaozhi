@@ -84,6 +84,8 @@ struct Launcher {
     YGSoulPage page() const { return current; }
     void Home() { current=YGSoulPage::kDesktop; }
 };
+enum { kDeviceStateStarting, kDeviceStateWifiConfiguring, kDeviceStateActivating, kDeviceStateIdle };
+struct Application { int state=kDeviceStateStarting; static Application& GetInstance(){static Application app;return app;} int GetDeviceState(){return state;} };
 struct TestDisplay {
     Launcher launcher_state_;
     void* ygsoul_image_=reinterpret_cast<void*>(1);
@@ -112,6 +114,9 @@ int main(int argc,char** argv) {
     assert(starting.SetRoleImage(argv[1],"jpg"));
     assert(starting.showing_boot_logo_ && starting.companion_shown==0 && starting.hidden==0);
     assert(!starting.SetRoleImage(argv[1],"eaf"));
+    Application::GetInstance().state=kDeviceStateIdle;
+    assert(starting.SetRoleImage(argv[1],"eaf"));
+    assert(starting.ygsoul_role_animation_!=nullptr);
     for (const char* format : {"default", "jpg", "eaf"}) {
         TestDisplay display;
         paused=foreground=false;
