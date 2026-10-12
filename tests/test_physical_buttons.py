@@ -210,7 +210,7 @@ int64_t clock_value=0;int64_t esp_timer_get_time(){return clock_value;}
 struct FactoryReset{static bool Pending(){return false;}};
 struct RoleAnimationStore{bool committing=false;static RoleAnimationStore& GetInstance(){static RoleAnimationStore store;return store;}bool IsCommitting(){return committing;}};
 struct Display{void ShowNotification(const char*){}};
-struct Board{Display display;int wakes=0;static Board& GetInstance(){static Board b;return b;}Display* GetDisplay(){return &display;}void WakeScreen(){++wakes;}};
+struct Board{Display display;int wakes=0;bool dark=true;static Board& GetInstance(){static Board b;return b;}Display* GetDisplay(){return &display;}bool IsScreenOff(){return dark;}void WakeScreen(){dark=false;++wakes;}};
 struct Application{
  State state=kDeviceStateIdle;std::atomic_bool physical_buttons_blocked_{false},physical_connect_cancelled_{false},voice_session_active_{true};
  std::vector<std::function<void()>> queued;int dispatches=0,standbys=0;
@@ -227,7 +227,8 @@ int main(){using A=YGSoulButtonAction;Application app;
  clock_value=2000000;app.state=kDeviceStateListening; // 不存在此状态的同名值：仅证明延迟后不反向切新会话。
  app.Drain();assert(app.standbys==1 && app.dispatches==0);
  app.state=kDeviceStateIdle;app.HandlePhysicalButton(A::BootDouble);clock_value=3000000;app.Drain();assert(app.dispatches==0);
- app.physical_buttons_blocked_=true;app.HandlePhysicalButton(A::BlockedPowerClick);app.physical_buttons_blocked_=false;app.Drain();assert(Board::GetInstance().wakes==1 && app.dispatches==0);
+ Board::GetInstance().dark=true;app.HandlePhysicalButton(A::PowerClick);clock_value=3600000;app.Drain();assert(Board::GetInstance().wakes==1 && !Board::GetInstance().dark && app.dispatches==0);
+ app.physical_buttons_blocked_=true;app.HandlePhysicalButton(A::BlockedPowerClick);app.physical_buttons_blocked_=false;app.Drain();assert(Board::GetInstance().wakes==2 && app.dispatches==0);
 }'''
     cpp=tmp_path/'sample.cc';cpp.write_text(code);binary=tmp_path/'sample'
     subprocess.run(['c++','-std=c++17','-I',str(ROOT/'main'),str(cpp),'-o',str(binary)],check=True)

@@ -1696,8 +1696,9 @@ void Application::HandlePhysicalButton(YGSoulButtonAction action) {
             return;
         }
         if (blocked || (!startup_hold && esp_timer_get_time() - sampled_at > 500000)) {
-            if (blocked && (action == YGSoulButtonAction::PowerClick ||
-                            action == YGSoulButtonAction::BlockedPowerClick)) Board::GetInstance().WakeScreen();
+            if ((action == YGSoulButtonAction::PowerClick ||
+                 action == YGSoulButtonAction::BlockedPowerClick) &&
+                (blocked || Board::GetInstance().IsScreenOff())) Board::GetInstance().WakeScreen();
             Board::GetInstance().GetDisplay()->ShowNotification("系统忙，请稍后重试");
             return;
         }
