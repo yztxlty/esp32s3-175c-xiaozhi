@@ -19,6 +19,7 @@ ASSETS = {}
 
 PNG_ASSETS = {
     "ygsoul_music_cover": ("ygsoul_music_cover.png", 190, 190),
+    "ygsoul_boot_last": ("ygsoul_boot_last.png", 360, 360),
 }
 
 

@@ -23,7 +23,7 @@
 #include <driver/spi_master.h>
 #include "esp_io_expander_tca9554.h"
 #include "settings.h"
-#include "assets/source_arrays/ygsoul_boot_lvgl.h"
+#include "assets/source_arrays/ygsoul_boot_gif.h"
 #include "ui/ygsoul_launcher_state.h"
 #include "music/music_client.h"
 #include "device_content/gallery_store.h"
@@ -284,6 +284,8 @@ private:
     std::unique_ptr<LvglImage> ygsoul_music_cover_;
     lv_obj_t* ygsoul_image_ = nullptr;
     lv_obj_t* ygsoul_boot_image_ = nullptr;
+    lv_obj_t* ygsoul_boot_animation_ = nullptr;
+    std::unique_ptr<LvglImage> ygsoul_boot_last_;
 
     static void SetPanelY(void* object, int32_t value) {
         lv_obj_set_y(static_cast<lv_obj_t*>(object), value);
@@ -1594,6 +1596,7 @@ private:
         }
 
         showing_boot_logo_ = false;
+        ApplyYGSoulTheme();
         lv_obj_add_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(emoji_label_, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(status_label_, LV_OBJ_FLAG_HIDDEN);
@@ -1605,17 +1608,21 @@ private:
             lv_obj_remove_flag(ygsoul_image_, LV_OBJ_FLAG_HIDDEN);
         }
         lv_obj_add_flag(ygsoul_boot_image_, LV_OBJ_FLAG_HIDDEN);
+        lv_gif_pause(ygsoul_boot_animation_);
+        lv_obj_add_flag(ygsoul_boot_animation_, LV_OBJ_FLAG_HIDDEN);
 
         RaiseYGSoulChrome();
         ApplyYGSoulOverlayStyle();
     }
 
-    void ShowYGSoulBootLogo() {
+    void ShowYGSoulBootLogo(bool animate = false) {
         if (ygsoul_boot_image_ == nullptr || emoji_box_ == nullptr) {
             return;
         }
 
         showing_boot_logo_ = true;
+        lv_obj_set_style_bg_color(lv_screen_active(), lv_color_black(), 0);
+        lv_obj_set_style_bg_color(container_, lv_color_black(), 0);
         lv_obj_add_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(emoji_label_, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(status_label_, LV_OBJ_FLAG_HIDDEN);
@@ -1624,7 +1631,15 @@ private:
             lv_eaf_pause(ygsoul_role_animation_);
             lv_obj_add_flag(ygsoul_role_animation_, LV_OBJ_FLAG_HIDDEN);
         }
-        lv_obj_remove_flag(ygsoul_boot_image_, LV_OBJ_FLAG_HIDDEN);
+        if (animate) {
+            lv_obj_add_flag(ygsoul_boot_image_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_remove_flag(ygsoul_boot_animation_, LV_OBJ_FLAG_HIDDEN);
+            lv_gif_resume(ygsoul_boot_animation_);
+        } else {
+            lv_gif_pause(ygsoul_boot_animation_);
+            lv_obj_add_flag(ygsoul_boot_animation_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_remove_flag(ygsoul_boot_image_, LV_OBJ_FLAG_HIDDEN);
+        }
         RaiseYGSoulChrome();
         ApplyYGSoulOverlayStyle();
     }
@@ -1679,9 +1694,15 @@ public:
         lv_obj_center(ygsoul_image_);
         lv_obj_add_flag(ygsoul_image_, LV_OBJ_FLAG_HIDDEN);
         ygsoul_boot_image_ = lv_image_create(lv_screen_active());
-        lv_image_set_src(ygsoul_boot_image_, &ygsoul_boot_lvgl);
+        ygsoul_boot_last_ = LoadYGSoulAsset("ygsoul_boot_last.cbin");
+        if (ygsoul_boot_last_) lv_image_set_src(ygsoul_boot_image_, ygsoul_boot_last_->image_dsc());
         lv_obj_center(ygsoul_boot_image_);
-        ShowYGSoulBootLogo();
+        ygsoul_boot_animation_ = lv_gif_create(lv_screen_active());
+        lv_gif_set_color_format(ygsoul_boot_animation_, LV_COLOR_FORMAT_RGB565);
+        lv_gif_set_src(ygsoul_boot_animation_, &ygsoul_boot_gif);
+        lv_gif_set_loop_count(ygsoul_boot_animation_, 1);
+        lv_obj_center(ygsoul_boot_animation_);
+        ShowYGSoulBootLogo(true);
         CreateLauncher();
         lv_display_add_event_cb(display_, rounder_event_cb, LV_EVENT_INVALIDATE_AREA, NULL);
     }
