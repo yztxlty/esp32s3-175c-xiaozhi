@@ -84,21 +84,32 @@ MusicPlayer::~MusicPlayer() {
     if (pcm_buffer_) vRingbufferDeleteWithCaps(pcm_buffer_);
 }
 
-void MusicPlayer::Begin(uint32_t epoch, int frame_duration_ms) {
+void MusicPlayer::Begin(uint32_t epoch, int frame_duration_ms, double discard_ms, bool start_paused) {
     if (!available_) {
         if (on_state_) on_state_(epoch, "FAILED");
         return;
     }
     Stop();
-    requested_frame_duration_ms_ = frame_duration_ms;
+    if (epoch == 0 || !std::isfinite(discard_ms) || discard_ms < 0) {
+        if (on_state_) on_state_(epoch, "FAILED");
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(decoder_config_mutex_);
+        requested_discard_ms_ = discard_ms;
+        requested_frame_duration_ms_ = frame_duration_ms;
+    }
     queued_end_epoch_ = 0;
     played_ms_ = 0;
+    played_samples_ = 0;
+    played_epoch_ = epoch;
+    paused_ = start_paused;
     active_epoch_ = epoch;
 }
 
-bool MusicPlayer::Feed(const uint8_t* data, size_t size) {
+bool MusicPlayer::Feed(const uint8_t* data, size_t size, uint32_t expected_epoch) {
     const auto epoch = active_epoch_.load();
-    if (!available_ || epoch == 0 || data == nullptr || size == 0 || size > sizeof(MusicChunk::data)) return false;
+    if ((expected_epoch && expected_epoch != epoch) || !available_ || epoch == 0 || data == nullptr || size == 0 || size > sizeof(MusicChunk::data)) return false;
     auto* chunk = static_cast<MusicChunk*>(
         heap_caps_malloc(sizeof(MusicChunk), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     if (!chunk) return false;
@@ -108,9 +119,9 @@ bool MusicPlayer::Feed(const uint8_t* data, size_t size) {
     heap_caps_free(chunk);
     return false;
 }
-bool MusicPlayer::FeedEnd() {
+bool MusicPlayer::FeedEnd(uint32_t expected_epoch) {
     const auto epoch = active_epoch_.load();
-    if (!available_ || epoch == 0) return false;
+    if ((expected_epoch && expected_epoch != epoch) || !available_ || epoch == 0) return false;
     auto* chunk = static_cast<MusicChunk*>(
         heap_caps_malloc(sizeof(MusicChunk), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     if (chunk) *chunk = MusicChunk{.epoch = epoch, .size = 0, .end = true};
@@ -150,7 +161,11 @@ void MusicPlayer::Run(void* arg) {
         if (self->decoder_epoch_ != chunk->epoch) {
             self->ResetDecoder();
             self->decoder_epoch_ = chunk->epoch;
-            self->frame_duration_ms_ = self->requested_frame_duration_ms_.load();
+            {
+                std::lock_guard<std::mutex> lock(self->decoder_config_mutex_);
+                self->frame_duration_ms_ = self->requested_frame_duration_ms_.load();
+                self->seek_trim_.Reset(chunk->epoch, self->requested_discard_ms_);
+            }
             self->demuxer_->Reset();
         }
         self->demuxer_->Process(chunk->data, chunk->size);
@@ -187,29 +202,34 @@ void MusicPlayer::Decode(const uint8_t* data, int sample_rate, size_t size) {
         sample_rate_ = sample_rate;
     }
     const size_t pcm_bytes = sample_rate * frame_duration_ms_ / 1000 * sizeof(int16_t);
-    PcmFrame* frame = nullptr;
-    while (running_ && epoch == active_epoch_.load()) {
-        if (xRingbufferSendAcquire(pcm_buffer_, reinterpret_cast<void**>(&frame),
-                                   sizeof(PcmFrame) + pcm_bytes, pdMS_TO_TICKS(20)) == pdTRUE) break;
-    }
-    if (!frame) return;
-    *frame = {epoch, 0, false};
+    std::vector<int16_t> pcm(pcm_bytes / sizeof(int16_t));
     esp_audio_dec_in_raw_t input = {
         .buffer = const_cast<uint8_t*>(data), .len = static_cast<uint32_t>(size),
         .consumed = 0, .frame_recover = ESP_AUDIO_DEC_RECOVERY_NONE,
     };
     esp_audio_dec_out_frame_t output = {
-        .buffer = reinterpret_cast<uint8_t*>(frame + 1),
+        .buffer = reinterpret_cast<uint8_t*>(pcm.data()),
         .len = static_cast<uint32_t>(pcm_bytes),
         .decoded_size = 0,
     };
     esp_audio_dec_info_t info = {};
     if (esp_opus_dec_decode(decoder_, &input, &output, &info) != ESP_AUDIO_ERR_OK || output.decoded_size == 0) {
-        xRingbufferSendComplete(pcm_buffer_, frame);
         Fail(epoch);
         return;
     }
-    frame->samples = output.decoded_size / sizeof(int16_t);
+    if (epoch != active_epoch_.load()) return;
+    const auto decoded_samples = output.decoded_size / sizeof(int16_t);
+    const auto dropped = seek_trim_.Drop(epoch, sample_rate, decoded_samples);
+    const auto retained = decoded_samples - dropped;
+    if (retained == 0) return;
+    PcmFrame* frame = nullptr;
+    while (running_ && epoch == active_epoch_.load()) {
+        if (xRingbufferSendAcquire(pcm_buffer_, reinterpret_cast<void**>(&frame),
+                                  sizeof(PcmFrame) + retained * sizeof(int16_t), pdMS_TO_TICKS(20)) == pdTRUE) break;
+    }
+    if (!frame) return;
+    *frame = {epoch, static_cast<uint32_t>(retained), false};
+    std::memcpy(frame + 1, pcm.data() + dropped, retained * sizeof(int16_t));
     buffered_samples_.fetch_add(frame->samples);
     xRingbufferSendComplete(pcm_buffer_, frame);
 }
@@ -261,7 +281,8 @@ void MusicPlayer::Output(void* arg) {
         if (!samples) continue;
         if (!codec->output_enabled()) codec->EnableOutput(true);
         codec->OutputData(pcm);
-        self->played_ms_.fetch_add(samples * 1000 / codec->output_sample_rate());
+        const auto played = self->played_samples_.fetch_add(samples) + samples;
+        self->played_ms_ = static_cast<uint64_t>(played) * 1000 / codec->output_sample_rate();
         if (prefill || self->playing_epoch_ != epoch) {
             self->playing_epoch_ = epoch;
             self->QueueState(epoch, "PLAYING");

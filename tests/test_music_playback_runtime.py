@@ -72,11 +72,13 @@ inline std::atomic_int decoded{0}, written{0}, device_state{0};
 inline std::atomic_bool hold_decode{false}, decode_held{false}, fail_decode{false};
 inline std::mutex samples_mutex;
 inline std::vector<int> samples;
+inline std::vector<size_t> pcm_lengths;
+inline std::atomic_bool ramp_decode{false};
 inline std::vector<std::chrono::steady_clock::time_point> output_times;
 constexpr int kDeviceStateIdle=0;
 struct Application{static Application& GetInstance(){static Application a;return a;}int GetDeviceState(){return device_state;}};
 struct Codec{bool output_enabled(){return true;}void EnableOutput(bool){}int output_sample_rate(){return 24000;}
- void OutputData(std::vector<int16_t>& pcm){ {std::lock_guard l(samples_mutex);samples.push_back(pcm[0]);output_times.push_back(std::chrono::steady_clock::now());}++written;std::this_thread::sleep_for(std::chrono::microseconds(pcm.size()*1000000/24000));}};
+ void OutputData(std::vector<int16_t>& pcm){ {std::lock_guard l(samples_mutex);samples.push_back(pcm[0]);pcm_lengths.push_back(pcm.size());output_times.push_back(std::chrono::steady_clock::now());}++written;std::this_thread::sleep_for(std::chrono::microseconds(pcm.size()*1000000/24000));}};
 struct Board{static Board& GetInstance(){static Board b;return b;}Codec* GetAudioCodec(){static Codec c;return &c;}};
 using esp_opus_dec_frame_duration_t=int;
 constexpr int ESP_OPUS_DEC_FRAME_DURATION_5_MS=5,ESP_OPUS_DEC_FRAME_DURATION_10_MS=10,ESP_OPUS_DEC_FRAME_DURATION_20_MS=20,ESP_OPUS_DEC_FRAME_DURATION_40_MS=40,ESP_OPUS_DEC_FRAME_DURATION_60_MS=60;
@@ -91,7 +93,7 @@ inline int esp_opus_dec_decode(void* d,esp_audio_dec_in_raw_t* in,esp_audio_dec_
  if(fail_decode.exchange(false))return -1;
  if(hold_decode.exchange(false)){decode_held=true;while(decode_held)std::this_thread::sleep_for(1ms);}
  auto c=static_cast<esp_opus_dec_cfg_t*>(d);out->decoded_size=c->sample_rate*c->frame_duration/1000*2;assert(out->len>=out->decoded_size);
- auto p=reinterpret_cast<int16_t*>(out->buffer);std::fill(p,p+out->decoded_size/2,in->buffer[0]);++decoded;return 0;}
+ auto p=reinterpret_cast<int16_t*>(out->buffer);std::fill(p,p+out->decoded_size/2,in->buffer[0]);if(ramp_decode)for(size_t i=0;i<out->decoded_size/2;i++)p[i]=i;++decoded;return 0;}
 '''
 
 CHECK = r'''
@@ -107,11 +109,23 @@ void until(std::function<bool()> p){auto limit=std::chrono::steady_clock::now()+
 int main(int argc,char** argv){std::string mode=argv[1];auto player=new MusicPlayer;std::atomic_bool completed=false,failed=false;
  current_player=player;
  player->OnState([&](uint32_t epoch,const char* s){if(std::strcmp(s,"COMPLETED")==0)completed=true;if(std::strcmp(s,"FAILED")==0)failed=true;});
- player->Begin(1,20);auto data=stream(mode=="tail"?3:(mode=="bounded"?240:120),7);
- if(mode=="seek")hold_decode=true;
+ const bool trim_mode=mode.rfind("trim",0)==0;
+ if(trim_mode&&mode!="trim_seek")ramp_decode=true;
+ player->Begin(1,20,trim_mode&&mode!="trim_seek"?(mode=="trim_all"?80.0:25.5):0,mode=="trim_pause");auto data=stream(trim_mode&&mode!="trim_seek"?4:(mode=="tail"?3:(mode=="bounded"?240:120)),7);
+ if(mode=="seek"||mode=="trim_seek")hold_decode=true;
  assert(player->Feed(data.data(),data.size()));
  if(mode!="jitter" && mode!="failure")assert(player->FeedEnd());
- if(mode=="seek"){
+ if(trim_mode&&mode!="trim_seek"){
+   until([]{return decoded.load()==4;});
+   if(mode=="trim_pause"){std::this_thread::sleep_for(80ms);assert(written==0);assert(!completed);player->Resume();}
+   until([&]{return completed.load();});
+   if(mode=="trim_all"){assert(written==0);assert(player->GetPlayedMs()==0);}
+   else{std::lock_guard l(samples_mutex);assert((pcm_lengths==std::vector<size_t>{348,480,480}));assert(samples[0]==132);assert(player->GetPlayedMs()==54);}
+ }else if(mode=="trim_seek"){
+   until([]{return decode_held.load();});player->Begin(2,20,25.5);auto next=stream(4,9);
+   assert(!player->Feed(next.data(),next.size(),1));assert(!player->FeedEnd(1));assert(player->Feed(next.data(),next.size(),2));assert(player->FeedEnd(2));decode_held=false;
+   until([&]{return completed.load();});std::lock_guard l(samples_mutex);assert((pcm_lengths==std::vector<size_t>{348,480,480}));for(auto v:samples)assert(v==9);assert(player->GetPlayedMs()==54);
+ }else if(mode=="seek"){
    until([]{return decode_held.load();});player->Begin(2,20);auto next=stream(4,9);assert(player->Feed(next.data(),next.size()));assert(player->FeedEnd());decode_held=false;
    until([&]{return completed.load();});std::lock_guard l(samples_mutex);assert(samples.size()==4);for(auto v:samples)assert(v==9);
  }else if(mode=="pause"){
@@ -162,7 +176,7 @@ def playback_binary():
     return binary
 
 
-@pytest.mark.parametrize('mode', ['pause', 'seek', 'prefetch', 'tail', 'jitter', 'bounded', 'failure'])
+@pytest.mark.parametrize('mode', ['pause', 'seek', 'prefetch', 'tail', 'jitter', 'bounded', 'failure', 'trim', 'trim_pause', 'trim_all', 'trim_seek'])
 def test_music_runtime(playback_binary, mode):
     subprocess.run([str(playback_binary), mode], check=True, timeout=8)
 

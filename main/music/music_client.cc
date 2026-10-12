@@ -52,7 +52,7 @@ void MusicClient::Start() {
 }
 
 void MusicClient::Stop() {
-    ReportPlaybackState("STOPPED");
+    ReportPlaybackState("STOPPED", stream_epoch_.load());
     SetUiState(MusicUiState::kDisconnected);
     running_ = false;
     {
@@ -174,7 +174,7 @@ bool MusicClient::Seek(uint32_t position_ms) {
 }
 
 bool MusicClient::StopPlayback() {
-    ReportPlaybackState("STOPPED");
+    ReportPlaybackState("STOPPED", stream_epoch_.load());
     const bool sent = Send("{\"type\":\"music.playback.stop\",\"reason\":\"user\"}");
     player_.Stop();
     if (sent) SetUiState(MusicUiState::kReady);
@@ -190,8 +190,8 @@ void MusicClient::SetBusy(bool busy) {
     const bool previous = busy_.exchange(busy);
     if (known && previous == busy) return;
     if (busy) {
-        const auto active_epoch = stream_epoch_.exchange(0);
-        if (active_epoch != 0) ReportPlaybackState("STOPPED");
+        const auto active_epoch = stream_epoch_.load();
+        if (active_epoch != 0) ReportPlaybackState("STOPPED", active_epoch);
         player_.Stop();
         if (active_epoch != 0) Send("{\"type\":\"music.playback.stop\",\"reason\":\"voice_busy\"}");
     }
@@ -212,6 +212,21 @@ void MusicClient::HandleText(const char* data, size_t size) {
     cJSON* root = cJSON_ParseWithLength(data, size);
     auto* type = root ? cJSON_GetObjectItem(root, "type") : nullptr;
     if (!cJSON_IsString(type)) { cJSON_Delete(root); return; }
+    const bool stream_control = strcmp(type->valuestring, "music.playback.stopped") == 0 ||
+        strcmp(type->valuestring, "music.playback.paused") == 0 ||
+        strcmp(type->valuestring, "music.playback.resumed") == 0 || strcmp(type->valuestring, "music.error") == 0;
+    if (stream_control) {
+        auto* message_epoch = cJSON_GetObjectItem(root, "streamEpoch");
+        auto* playback = cJSON_GetObjectItem(root, "playbackId");
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto current = stream_epoch_.load();
+        if ((cJSON_IsNumber(message_epoch) && message_epoch->valuedouble != current) ||
+            (!cJSON_IsNumber(message_epoch) && (current & 0x80000000u)) ||
+            (cJSON_IsString(playback) && playback_id_ != playback->valuestring)) {
+            cJSON_Delete(root);
+            return;
+        }
+    }
     if (strcmp(type->valuestring, "music.hello") == 0 || strcmp(type->valuestring, "music.playlist.replace") == 0) {
         auto* revision = cJSON_GetObjectItem(root, "revision");
         auto* items = cJSON_GetObjectItem(root, "items");
@@ -256,6 +271,8 @@ void MusicClient::HandleText(const char* data, size_t size) {
         auto* duration = cJSON_GetObjectItem(root, "frameDurationMs");
         auto* playback = cJSON_GetObjectItem(root, "playbackId");
         auto* position = cJSON_GetObjectItem(root, "positionMs");
+        auto* discard = cJSON_GetObjectItem(root, "seekDiscardMs");
+        auto* start_paused = cJSON_GetObjectItem(root, "startPaused");
         if (cJSON_IsNumber(epoch)) {
             {
                 std::lock_guard<std::mutex> lock(mutex_);
@@ -273,13 +290,16 @@ void MusicClient::HandleText(const char* data, size_t size) {
             ESP_LOGI(TAG, "Playback started: id=%s, epoch=%lu",
                      cJSON_IsString(playback) ? playback->valuestring : "",
                      static_cast<unsigned long>(stream_epoch_.load()));
-            SetUiState(MusicUiState::kBuffering);
             if (busy_.load()) {
-                ReportPlaybackState("STOPPED");
+                ReportPlaybackState("STOPPED", stream_epoch_.load());
                 stream_epoch_ = 0;
                 Send("{\"type\":\"music.playback.stop\",\"reason\":\"voice_busy\"}");
             } else {
-                player_.Begin(stream_epoch_.load(), cJSON_IsNumber(duration) ? duration->valueint : 60);
+                const auto started_epoch = stream_epoch_.load();
+                player_.Begin(started_epoch, cJSON_IsNumber(duration) ? duration->valueint : 60,
+                              cJSON_IsNumber(discard) ? discard->valuedouble : 0, cJSON_IsTrue(start_paused));
+                if (started_epoch == stream_epoch_.load() && player_.GetActiveEpoch() == started_epoch)
+                    SetUiState(cJSON_IsTrue(start_paused) ? MusicUiState::kPaused : MusicUiState::kBuffering);
             }
         }
     } else if (strcmp(type->valuestring, "music.playback.stopped") == 0) {
@@ -290,7 +310,7 @@ void MusicClient::HandleText(const char* data, size_t size) {
     } else if (strcmp(type->valuestring, "music.playback.paused") == 0) {
         player_.Pause();
         SetUiState(MusicUiState::kPaused);
-        ReportPlaybackState("PAUSED");
+        ReportPlaybackState("PAUSED", stream_epoch_.load());
     } else if (strcmp(type->valuestring, "music.playback.resumed") == 0) {
         SetUiState(MusicUiState::kBuffering);
         player_.Resume();
@@ -305,7 +325,7 @@ void MusicClient::HandleText(const char* data, size_t size) {
             (cJSON_IsString(code) && strcmp(code->valuestring, "STATE_CONFIRM_FAILED") == 0);
         if (!confirmation_failed) {
             SetUiState(MusicUiState::kFailed);
-            ReportPlaybackState("FAILED");
+            ReportPlaybackState("FAILED", stream_epoch_.load());
             player_.Stop();
             stream_epoch_ = 0;
             expected_sequence_ = 0;
@@ -320,16 +340,18 @@ void MusicClient::HandleBinary(const uint8_t* data, size_t size) {
     if (!ParseMusicFrame(data, size, epoch, frame) || frame.epoch != epoch) return;
     auto expected = expected_sequence_.load();
     if (frame.sequence != expected || !expected_sequence_.compare_exchange_strong(expected, expected + 1)) {
-        ReportPlaybackState("FAILED");
+        if (frame.epoch != stream_epoch_.load()) return;
+        ReportPlaybackState("FAILED", frame.epoch);
         Send("{\"type\":\"music.playback.stop\",\"reason\":\"sequence_gap\"}");
         stream_epoch_ = 0;
         expected_sequence_ = 0;
         player_.Stop();
         return;
     }
-    const bool accepted = frame.end ? player_.FeedEnd() : player_.Feed(frame.payload, frame.payload_size);
+    const bool accepted = frame.end ? player_.FeedEnd(frame.epoch) : player_.Feed(frame.payload, frame.payload_size, frame.epoch);
     if (!accepted) {
-        ReportPlaybackState("FAILED");
+        if (frame.epoch != stream_epoch_.load()) return;
+        ReportPlaybackState("FAILED", frame.epoch);
         Send("{\"type\":\"music.playback.stop\",\"reason\":\"buffer_failed\"}");
         stream_epoch_ = 0;
         expected_sequence_ = 0;
@@ -340,8 +362,13 @@ void MusicClient::ReportPlaybackState(const char* state, uint32_t expected_epoch
     bool changed = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (expected_epoch && expected_epoch != stream_epoch_.load()) return;
-        if (strcmp(state, "PLAYING") == 0 && ui_state_.load() == MusicUiState::kPaused) return;
+        const auto epoch = stream_epoch_.load();
+        if (epoch == 0) return;
+        if (expected_epoch && expected_epoch != epoch) return;
+        if (strcmp(state, "PLAYING") == 0 && (ui_state_.load() == MusicUiState::kPaused ||
+            player_.GetActiveEpoch() != epoch || player_.GetPlayedSamples() == 0)) return;
+        const auto position = position_ms_.load() +
+            (player_.GetPlayedEpoch() == epoch ? player_.GetPlayedMs() : 0);
         auto target = ui_state_.load();
         const bool terminal = strcmp(state, "COMPLETED") == 0 || strcmp(state, "STOPPED") == 0 || strcmp(state, "FAILED") == 0;
         if (strcmp(state, "PLAYING") == 0) target = MusicUiState::kPlaying;
@@ -351,7 +378,7 @@ void MusicClient::ReportPlaybackState(const char* state, uint32_t expected_epoch
         changed = ui_state_.exchange(target) != target;
         // 当前云端状态接口不接受 BUFFERING；仅更新设备展示。
         if (strcmp(state, "BUFFERING") != 0 && !playback_id_.empty() && connected_ && websocket_) {
-            websocket_->Send("{\"type\":\"music.playback.state\",\"playbackId\":\"" + playback_id_ + "\",\"status\":\"" + state + "\",\"positionMs\":" + std::to_string(GetPositionMs()) + "}");
+            websocket_->Send("{\"type\":\"music.playback.state\",\"playbackId\":\"" + playback_id_ + "\",\"status\":\"" + state + "\",\"positionMs\":" + std::to_string(position) + ",\"streamEpoch\":" + std::to_string(epoch) + "}");
         }
         if (terminal) {
             stream_epoch_ = 0;
@@ -411,7 +438,8 @@ void MusicClient::Run(void* arg) {
             if (!self->running_) break;
             self->player_.DispatchState();
             if (xTaskGetTickCount() - checkpoint_at >= pdMS_TO_TICKS(5000)) {
-                if (self->GetUiState() == MusicUiState::kPlaying) self->ReportPlaybackState("PLAYING");
+                const auto checkpoint_epoch = self->stream_epoch_.load();
+                if (self->GetUiState() == MusicUiState::kPlaying) self->ReportPlaybackState("PLAYING", checkpoint_epoch);
                 checkpoint_at = xTaskGetTickCount();
             }
             if (self->GetUiState() == MusicUiState::kDisconnected) break;
