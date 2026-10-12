@@ -880,8 +880,11 @@ void Application::InitializeManagementClient() {
             auto incoming_id = cJSON_GetObjectItem(incoming_payload, "requestId");
             const std::string request = cJSON_IsString(incoming_id) ? incoming_id->valuestring : "";
             cJSON_Delete(incoming);
+            std::unique_lock<std::mutex> worker_lock(mutex_);
             if (animation_worker_active_.exchange(true)) {
-                if (RoleAnimationStore::GetInstance().IsApplyingRequest(request)) {
+                const bool duplicate = !request.empty() && animation_worker_request_id_ == request;
+                worker_lock.unlock();
+                if (duplicate || RoleAnimationStore::GetInstance().IsApplyingRequest(request)) {
                     ESP_LOGI(TAG, "Animation duplicate while applying: request=%s", request.c_str());
                     return;
                 }
@@ -898,6 +901,8 @@ void Application::InitializeManagementClient() {
                 cJSON_Delete(reply);
                 return;
             }
+            animation_worker_request_id_ = request;
+            worker_lock.unlock();
             if (!animation_apply) ContentStorage::GetInstance().BeginTransfer();
             struct Work { Application* app; std::string message; bool transfer; };
             auto* work = new (std::nothrow) Work{this, message, !animation_apply};
@@ -907,13 +912,21 @@ void Application::InitializeManagementClient() {
                     if (root != nullptr) job->app->HandleCustomMessage(root);
                     cJSON_Delete(root);
                     if (job->transfer) ContentStorage::GetInstance().EndTransfer();
-                    job->app->animation_worker_active_ = false;
+                    {
+                        std::lock_guard<std::mutex> lock(job->app->mutex_);
+                        job->app->animation_worker_request_id_.clear();
+                        job->app->animation_worker_active_ = false;
+                    }
                     vTaskDeleteWithCaps(nullptr);
                 }, "role_anim_apply", 12288, work, 2, nullptr,
                 MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) != pdPASS) {
                 delete work;
                 if (!animation_apply) ContentStorage::GetInstance().EndTransfer();
-                animation_worker_active_ = false;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    animation_worker_request_id_.clear();
+                    animation_worker_active_ = false;
+                }
                 ESP_LOGE(TAG, "Animation worker allocation failed: request=%s", request.c_str());
                 auto reply = cJSON_CreateObject();
                 cJSON_AddStringToObject(reply, "type", "custom");
