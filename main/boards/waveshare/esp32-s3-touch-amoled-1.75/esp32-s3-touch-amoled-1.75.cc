@@ -1701,6 +1701,7 @@ public:
         lv_gif_set_color_format(ygsoul_boot_animation_, LV_COLOR_FORMAT_RGB565);
         lv_gif_set_src(ygsoul_boot_animation_, &ygsoul_boot_gif);
         lv_gif_set_loop_count(ygsoul_boot_animation_, 1);
+        ESP_LOGI(TAG, "Boot GIF loaded=%d frames=10 duration=3500ms", lv_gif_is_loaded(ygsoul_boot_animation_));
         lv_obj_center(ygsoul_boot_animation_);
         ShowYGSoulBootLogo(true);
         CreateLauncher();
@@ -1898,6 +1899,7 @@ public:
         if (path == nullptr || !IsSetupUICalled() || ygsoul_image_ == nullptr) {
             return false;
         }
+        if (showing_boot_logo_ && format != nullptr && strcmp(format, "eaf") == 0) return false;
         if (path[0] == '\0') {
             DisplayLockGuard lock(this);
             if (!lock) return false;
@@ -1905,7 +1907,7 @@ public:
             if (launcher_state_.page() != YGSoulPage::kMusicPlayer &&
                 launcher_state_.page() != YGSoulPage::kWatch) {
                 launcher_state_.Home();
-                HideLauncher();
+                if (!showing_boot_logo_) HideLauncher();
             }
             lv_image_set_src(ygsoul_image_, nullptr);
             ygsoul_companion_.reset();
@@ -1989,7 +1991,7 @@ public:
             if (launcher_state_.page() != YGSoulPage::kMusicPlayer &&
                 launcher_state_.page() != YGSoulPage::kWatch) {
                 launcher_state_.Home();
-                HideLauncher();
+                if (!showing_boot_logo_) HideLauncher();
             }
             ygsoul_companion_ = std::move(image);
             custom_role_image_ = true;

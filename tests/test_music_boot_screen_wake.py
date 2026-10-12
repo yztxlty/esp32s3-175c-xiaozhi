@@ -106,6 +106,12 @@ struct TestDisplay {
 ''' + helper + method + r'''
 };
 int main(int argc,char** argv) {
+    TestDisplay starting;
+    starting.showing_boot_logo_=true;
+    starting.launcher_state_.current=YGSoulPage::kDesktop;
+    assert(starting.SetRoleImage(argv[1],"jpg"));
+    assert(starting.showing_boot_logo_ && starting.companion_shown==0 && starting.hidden==0);
+    assert(!starting.SetRoleImage(argv[1],"eaf"));
     for (const char* format : {"default", "jpg", "eaf"}) {
         TestDisplay display;
         paused=foreground=false;
