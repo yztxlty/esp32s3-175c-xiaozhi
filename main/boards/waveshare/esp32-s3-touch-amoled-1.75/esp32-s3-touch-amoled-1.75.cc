@@ -1953,16 +1953,19 @@ public:
                     heap_caps_free(data);
                     return false;
                 }
+                auto animation = lv_eaf_create(lv_screen_active());
+                lv_obj_add_flag(animation, LV_OBJ_FLAG_HIDDEN);
+                lv_eaf_set_src(animation, asset->image_dsc());
+                lv_eaf_set_loop_count(animation, -1);
+                if (!lv_eaf_is_loaded(animation)) {
+                    lv_obj_delete(animation);
+                    heap_caps_free(data);
+                    return false;
+                }
                 StopRoleAnimation();
                 ygsoul_role_animation_bytes_ = data;
                 ygsoul_role_animation_asset_ = std::move(asset);
-                ygsoul_role_animation_ = lv_eaf_create(lv_screen_active());
-                lv_eaf_set_src(ygsoul_role_animation_, ygsoul_role_animation_asset_->image_dsc());
-                lv_eaf_set_loop_count(ygsoul_role_animation_, -1);
-                if (!lv_eaf_is_loaded(ygsoul_role_animation_)) {
-                    StopRoleAnimation();
-                    return false;
-                }
+                ygsoul_role_animation_ = animation;
                 const auto image = static_cast<const lv_img_dsc_t*>(lv_image_get_src(ygsoul_role_animation_));
                 if (image != nullptr && image->header.w > 0 && image->header.h > 0) {
                     const uint32_t width_scale = DISPLAY_WIDTH * 256U / image->header.w;

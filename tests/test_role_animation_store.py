@@ -459,7 +459,7 @@ class Settings {public: Settings(const char*,bool) {} std::string GetString(cons
 class Display {public:
     bool SetRoleImage(const char* path,const char* = "jpg") {
         ++calls;
-        if(std::string(path)=="broken.eaf") {visible.clear();return false;}
+        if(std::string(path)=="broken.eaf") return false;
         visible=path;return true;
     }
 };
@@ -485,7 +485,7 @@ int main(int argc,char**) {
         store.items_.clear();store.Resume();assert(visible=="photo.jpg");
     } else if(argc==2) {
         store.Show("idle");applying=true;
-        assert(!store.Show("speaking"));assert(visible=="photo.jpg");applying=false;
+        assert(!store.Show("speaking"));assert(visible=="idle.eaf");applying=false;
         store.Resume();assert(visible=="speak.eaf");
     } else {
         store.Show("idle");
@@ -682,3 +682,36 @@ int main() {
     binary=tmp_path/'jpeg'
     subprocess.run(['c++','-std=c++17',str(source),'-o',str(binary)],check=True)
     subprocess.run([str(binary)],cwd=tmp_path,check=True,timeout=5)
+
+
+def test_installed_animation_never_falls_back_to_static_on_switch_or_download(tmp_path):
+    source=(ROOT/'main/device_content/role_animation_store.cc').read_text()
+    start=source.index('bool RoleAnimationStore::Show(')
+    method=source[start:source.index('\n}',start)+2].replace('RoleAnimationStore::Show','Store::Show')
+    code=r'''
+#include <algorithm>
+#include <cassert>
+#include <mutex>
+#include <string>
+#include <vector>
+#define ESP_LOGW(...)
+#define ESP_LOGI(...)
+struct Display { int clears=0; bool SetRoleImage(const char* p,const char* ="jpg"){if(!p[0])++clears;return false;} } display;
+struct Board {static Board& GetInstance(){static Board b;return b;} Display* GetDisplay(){return &display;}};
+struct RoleVisualStore {int calls=0;static RoleVisualStore& GetInstance(){static RoleVisualStore s;return s;}void LoadActive(bool){++calls;}};
+struct Settings {Settings(const char*,bool){}std::string GetString(const char*){return "portrait";}};
+struct Store {
+ struct Item {std::string action_code,path;unsigned bytes=10;};
+ std::recursive_mutex state_mutex_;std::vector<Item> items_;std::string requested_action_,current_action_;bool applying=false;
+ bool IsApplying(){return applying;} bool Show(const std::string&);
+};
+'''+method+r'''
+int main(){Store s;s.items_={{"idle","idle.eaf"},{"speaking","speaking.eaf"}};
+assert(!s.Show("speaking"));assert(RoleVisualStore::GetInstance().calls==0&&display.clears==0);
+s.applying=true;assert(!s.Show("listening"));assert(RoleVisualStore::GetInstance().calls==0);
+s.items_.clear();assert(!s.Show("listening"));assert(RoleVisualStore::GetInstance().calls==1);
+}
+'''
+    cpp=tmp_path/'fallback.cc';binary=tmp_path/'fallback';cpp.write_text(code)
+    subprocess.run(['c++','-std=c++17',str(cpp),'-o',str(binary)],check=True)
+    subprocess.run([str(binary)],check=True)

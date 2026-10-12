@@ -56,7 +56,9 @@ inline void* lv_screen_active() { return nullptr; }
 inline void* lv_eaf_create(void*) { return reinterpret_cast<void*>(4); }
 inline void lv_eaf_set_src(void*,const void*) {}
 inline void lv_eaf_set_loop_count(void*,int) {}
-inline bool lv_eaf_is_loaded(void*) { return true; }
+inline bool eaf_loaded=true;
+inline bool lv_eaf_is_loaded(void*) { return eaf_loaded; }
+inline void lv_obj_delete(void*) {}
 inline const void* lv_image_get_src(void*) { static lv_img_dsc_t image; return &image; }
 inline void lv_eaf_pause(void*) { paused=true; }
 inline void lv_obj_move_foreground(void*) { foreground=true; }
@@ -97,11 +99,11 @@ struct TestDisplay {
     std::unique_ptr<LvglAllocatedImage> ygsoul_companion_;
     bool custom_role_image_=false;
     bool showing_boot_logo_=false;
-    int hidden=0, companion_shown=0;
+    int hidden=0, companion_shown=0, stopped=0;
     ~TestDisplay() { std::free(ygsoul_role_animation_bytes_); }
     bool IsSetupUICalled() { return true; }
     std::unique_ptr<LvglAllocatedImage> LoadYGSoulAsset(const char*) { return std::make_unique<LvglAllocatedImage>(); }
-    void StopRoleAnimation() {}
+    void StopRoleAnimation() { ++stopped; ygsoul_role_animation_=nullptr; }
     void StopYGSoulSpeakingAnimation() {}
     void ShowYGSoulCompanion() { ++companion_shown; }
     void HideLauncher() { ++hidden; ShowYGSoulCompanion(); }
@@ -117,6 +119,12 @@ int main(int argc,char** argv) {
     Application::GetInstance().state=kDeviceStateIdle;
     assert(starting.SetRoleImage(argv[1],"eaf"));
     assert(starting.ygsoul_role_animation_!=nullptr);
+    const auto previous=starting.ygsoul_role_animation_;
+    const int stops=starting.stopped;
+    eaf_loaded=false;
+    assert(!starting.SetRoleImage(argv[1],"eaf"));
+    assert(starting.ygsoul_role_animation_==previous && starting.stopped==stops);
+    eaf_loaded=true;
     for (const char* format : {"default", "jpg", "eaf"}) {
         TestDisplay display;
         paused=foreground=false;

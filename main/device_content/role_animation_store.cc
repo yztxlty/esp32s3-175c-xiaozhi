@@ -599,7 +599,7 @@ bool RoleAnimationStore::Show(const std::string& action_code) {
     requested_action_ = action_code;
     if (IsApplying()) {
         current_action_.clear();
-        RoleVisualStore::GetInstance().LoadActive(false);
+        if (items_.empty()) RoleVisualStore::GetInstance().LoadActive(false);
         return false;
     }
     for (const auto& candidate : {action_code, std::string("idle")}) {
@@ -621,6 +621,7 @@ bool RoleAnimationStore::Show(const std::string& action_code) {
         return true;
     }
     current_action_.clear();
+    if (!items_.empty()) return false;
     if (Settings("companion", false).GetString("active_slot").empty()) {
         Board::GetInstance().GetDisplay()->SetRoleImage("");
     } else {
