@@ -3,6 +3,9 @@
 #include "ydp_device_auth.h"
 #include "diagnostics/client.h"
 #include "device_content/factory_reset.h"
+#ifdef CONFIG_USE_YGSOUL_BLE_WIFI_PROVISIONING
+#include "ygsoul_ble_provisioning.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -63,6 +66,43 @@ std::string PrintJson(cJSON* object) {
     std::string payload(text ? text : "{}");
     cJSON_free(text);
     return payload;
+}
+
+bool AddActivationReset(cJSON* request) {
+    const bool pending = FactoryReset::Pending();
+    cJSON* report = pending ? FactoryReset::Report() : nullptr;
+    if (pending && !report) return false;
+    if (!cJSON_AddNumberToObject(request, "factoryReset", pending ? 1 : 0)) {
+        cJSON_Delete(report);
+        return false;
+    }
+#ifdef CONFIG_USE_YGSOUL_BLE_WIFI_PROVISIONING
+    if (report) {
+        const auto session_id = YgSoulBleProvisioning::GetInstance().GetPairingSessionId();
+        if (!session_id.empty() && !cJSON_AddStringToObject(request, "pairingSessionId", session_id.c_str())) {
+            cJSON_Delete(report);
+            return false;
+        }
+    }
+#endif
+    if (report && !cJSON_AddItemToObject(request, "reset", report)) {
+        cJSON_Delete(report);
+        return false;
+    }
+    return true;
+}
+
+bool AcknowledgeActivationReset(cJSON* response, const std::string& reset_id,
+                                std::string& reset_status) {
+    if (reset_id.empty()) return true;
+    auto* result = cJSON_GetObjectItemCaseSensitive(response, "resetResult");
+    auto* id = cJSON_GetObjectItemCaseSensitive(result, "resetId");
+    auto* status = cJSON_GetObjectItemCaseSensitive(result, "syncStatus");
+    if (!cJSON_IsString(id) || reset_id != id->valuestring || !cJSON_IsString(status)) return false;
+    reset_status = status->valuestring;
+    if (reset_status == "PENDING") return true;
+    return (reset_status == "APPLIED" || reset_status == "SUPERSEDED") &&
+        FactoryReset::Acknowledge(reset_status);
 }
 
 cJSON* BuildAuthObject(const std::string& device_id, const std::string& product_key, int key_version,
@@ -249,6 +289,16 @@ void YdpBootstrap::Prove(const std::string& ydp_endpoint, const char* purpose, c
     cJSON* proof_request =
         BuildAuthObject(device_id, product_key, key_version, firmware_version, device_nonce, purpose,
                         transport, &timestamp, &challenge_value, &signature);
+    if (!reset && (strcmp(purpose, kPurposeActivate) == 0 || strcmp(purpose, kPurposeRefresh) == 0)) {
+        if (!AddActivationReset(proof_request)) {
+            cJSON_Delete(proof_request);
+            if (callback) callback(false, {}, "reset_journal_invalid");
+            return;
+        }
+    }
+    auto* activation_report = cJSON_GetObjectItemCaseSensitive(proof_request, "reset");
+    auto* activation_id = cJSON_GetObjectItemCaseSensitive(activation_report, "resetId");
+    const std::string activation_reset_id = cJSON_IsString(activation_id) ? activation_id->valuestring : "";
     if (reset) cJSON_AddItemToObject(proof_request, "reset", cJSON_Duplicate(reset, true));
     std::string proof_payload = PrintJson(proof_request);
     cJSON_Delete(proof_request);
@@ -298,6 +348,11 @@ void YdpBootstrap::Prove(const std::string& ydp_endpoint, const char* purpose, c
         return;
     }
 
+    if (!AcknowledgeActivationReset(response_json, activation_reset_id, credentials.reset_status)) {
+        cJSON_Delete(response_json);
+        if (callback) callback(false, {}, "reset_response_mismatch");
+        return;
+    }
     auto* reset_context = cJSON_GetObjectItem(response_json, "resetContext");
     auto* binding_version = cJSON_IsObject(reset_context) ? cJSON_GetObjectItem(reset_context, "bindingVersion") : nullptr;
     if (cJSON_IsString(binding_version) && binding_version->valuestring[0] != '\0' &&

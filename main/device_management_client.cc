@@ -58,8 +58,9 @@ bool DeviceManagementClient::Start() {
     }
     running_ = true;
     ESP_LOGI(TAG, "Management url=%s", url_.c_str());
+    // 重连检查会读取 NVS 还原记录；Flash 关闭缓存时任务栈必须位于内部 RAM。
     if (xTaskCreateWithCaps(Run, "device_mgmt", 8192, this, 2, nullptr,
-                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+                            MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) != pdPASS) {
         started_ = false;
         running_ = false;
         ESP_LOGE(TAG, "Unable to allocate management worker");

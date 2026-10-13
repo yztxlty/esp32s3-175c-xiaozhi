@@ -17,8 +17,8 @@ def test_reset_success_requires_durable_marker_and_actual_cleanup():
 def test_pending_reset_blocks_new_management_connection_and_content():
     app = (ROOT / 'main/application.cc').read_text()
     activation = app.split('void Application::ActivationTask()', 1)[1].split('void Application::CheckAssetsVersion()', 1)[0]
-    assert activation.index('FactoryReset::Sync') < activation.index('InitializeManagementClient()')
-    assert activation.index('FactoryReset::Sync') < activation.index('FactoryReset::Cleanup')
+    assert activation.index('bootstrap.Activate') < activation.index('InitializeManagementClient()')
+    assert activation.index('bootstrap.Activate') < activation.index('FactoryReset::Cleanup')
     assert 'if (!FactoryReset::Pending()) break;' in activation
     assert 'reset_in_progress' in app
 
@@ -383,7 +383,7 @@ def test_physical_settings_restore_entry_uses_device_source_and_preserves_reboot
 
 def test_success_ack_has_two_verified_cleanup_results_before_network_wipe():
     app = (ROOT / 'main/application.cc').read_text()
-    report = app.split('cJSON_AddBoolToObject(reported, "factoryReset", true);', 1)[1].split('\n        }', 1)[0]
+    report = app.split('cJSON_AddNumberToObject(reported, "factoryReset", 1);', 1)[1].split('\n        }', 1)[0]
     assert 'cJSON_AddBoolToObject(cleanup, "resources", true)' in report
     assert 'cJSON_AddBoolToObject(cleanup, "settings", true)' in report
     tail = app.split('factoryReset ACK sent, wiping wifi after flush', 1)[1].split('\n}\n', 1)[0]

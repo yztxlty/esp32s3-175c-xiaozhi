@@ -67,9 +67,9 @@ def test_management_commands_ack_unbind_then_wipes_wifi_and_reboots_into_pairing
 def test_management_commands_factory_reset_reboots_after_wiping_wifi():
     source = (ROOT / "main/application.cc").read_text()
     assert 'strcmp(command->valuestring, "factoryReset") == 0' in source
-    assert 'cJSON_AddBoolToObject(reported, "factoryReset", true)' in source
+    assert 'cJSON_AddNumberToObject(reported, "factoryReset", 1)' in source
     assert 'factoryReset ACK sent, wiping wifi after flush' in source
-    ack_idx = source.index('cJSON_AddBoolToObject(reported, "factoryReset", true)')
+    ack_idx = source.index('cJSON_AddNumberToObject(reported, "factoryReset", 1)')
     factory_schedule_idx = source.index('if (succeeded && strcmp(command->valuestring, "factoryReset") == 0)', ack_idx)
     wipe_idx = source.index('CompleteFactoryResetNetwork()', factory_schedule_idx)
     assert ack_idx < wipe_idx

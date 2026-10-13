@@ -443,7 +443,11 @@ void Application::ActivationTask() {
     bootstrap.SetKeyVersion(1);
     bootstrap.SetTransport("websocket");
     while (FactoryReset::Pending()) {
-        const bool synced = FactoryReset::Sync(CONFIG_YDP_ACTIVATION_BASE_URL);
+        bool synced = false;
+        bootstrap.Activate(CONFIG_YDP_ACTIVATION_BASE_URL,
+            [&](bool success, const ygsoul::ydp::ActivateCredentials& credentials, const std::string&) {
+                synced = success && (credentials.reset_status == "APPLIED" || credentials.reset_status == "SUPERSEDED");
+            });
         if (!FactoryReset::Pending()) break;
         if (FactoryReset::Cleanup() && (synced || FactoryReset::Sync(CONFIG_YDP_ACTIVATION_BASE_URL))) {
             if (FactoryReset::Pending()) CompleteFactoryResetNetwork();
@@ -1354,7 +1358,7 @@ void Application::HandleCustomMessage(const cJSON* root) {
             cJSON_AddBoolToObject(reported, "unbound", true);
         }
         if (succeeded && strcmp(command->valuestring, "factoryReset") == 0) {
-            cJSON_AddBoolToObject(reported, "factoryReset", true);
+            cJSON_AddNumberToObject(reported, "factoryReset", 1);
             auto cleanup = cJSON_AddObjectToObject(reported, "cleanup");
             cJSON_AddBoolToObject(cleanup, "resources", true);
             cJSON_AddBoolToObject(cleanup, "settings", true);
