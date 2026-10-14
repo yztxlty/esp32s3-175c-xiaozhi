@@ -223,7 +223,10 @@ def test_pairing_can_preempt_an_active_conversation_and_switch_to_logo():
     assert "kDeviceStateWifiConfiguring" in emotion
     assert "ShowYGSoulBootLogo();" in emotion
     assert "ygsoul_boot_image_" in display
-    assert "ygsoul_boot_lvgl" in display
+    assert 'LoadYGSoulAsset("ygsoul_boot_last.cbin")' in display
+    assert "lv_image_set_src(ygsoul_boot_image_, ygsoul_boot_last_->image_dsc())" in display
+    assert "lv_gif_set_src(ygsoul_boot_animation_, &ygsoul_boot_gif)" in display
+    assert "lv_gif_set_loop_count(ygsoul_boot_animation_, 1)" in display
     assert "Voice command: enter wifi config" in app
     assert "ESP_ERROR_CHECK(esp_bt_controller_mem_release" not in ble
 

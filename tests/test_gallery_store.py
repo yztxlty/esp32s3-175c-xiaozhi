@@ -154,7 +154,7 @@ def test_gallery_uses_espressif_eaf_player_for_embedded_playback():
 
 def test_music_network_client_does_not_start_before_network_stack():
     board = (ROOT / 'main/boards/waveshare/esp32-s3-touch-amoled-1.75/esp32-s3-touch-amoled-1.75.cc').read_text()
-    setup = board[board.index('virtual void SetupUI() override'):board.index('virtual void SetChatMessage')]
+    setup = board[board.index('virtual void SetupUI() override'):board.index('bool OpenMediaMenu(')]
     assert 'StartMusicClient();' not in setup
 
 

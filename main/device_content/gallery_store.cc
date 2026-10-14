@@ -6,6 +6,8 @@
 #include <cJSON.h>
 #include <mbedtls/sha256.h>
 #include <esp_log.h>
+#include <esp_timer.h>
+#include <cmath>
 
 #include <algorithm>
 #include <cerrno>
@@ -37,14 +39,29 @@ std::string ItemFileName(const std::string& sha256, const std::string& item_id, 
 bool ExistingFileMatches(const GalleryStore::Item& item) {
     FILE* file = fopen(item.path.c_str(), "rb");
     if (!file) return false;
-    const bool ok = fseek(file, 0, SEEK_END) == 0 && ftell(file) == static_cast<long>(item.bytes);
+    mbedtls_sha256_context sha;
+    mbedtls_sha256_init(&sha);
+    mbedtls_sha256_starts(&sha, 0);
+    unsigned char buffer[4096], digest[32];
+    size_t total = 0, read;
+    while ((read = fread(buffer, 1, sizeof(buffer), file)) > 0) {
+        mbedtls_sha256_update(&sha, buffer, read);
+        total += read;
+    }
+    const bool ok = !ferror(file) && total == item.bytes;
     fclose(file);
-    return ok;
+    mbedtls_sha256_finish(&sha, digest);
+    mbedtls_sha256_free(&sha);
+    std::string expected = item.sha256;
+    std::transform(expected.begin(), expected.end(), expected.begin(), ::tolower);
+    return ok && DigestHex(digest) == expected;
 }
 
 bool Download(const std::string& url, const std::string& path,
               const std::string& sha256, size_t expected_bytes,
-              const std::string& format) {
+              const std::string& format,
+              const std::function<void(size_t)>& received,
+              const std::function<void()>& downloaded) {
     if (url.rfind("https://", 0) != 0 || sha256.size() != 64 ||
         expected_bytes == 0 || expected_bytes > kMaxFileBytes) {
         ESP_LOGE(TAG, "Invalid download metadata: bytes=%u sha_len=%u",
@@ -86,9 +103,11 @@ bool Download(const std::string& url, const std::string& path,
         if (total < sizeof(head)) memcpy(head + total, buffer, std::min<size_t>(read, sizeof(head) - total));
         mbedtls_sha256_update(&sha, reinterpret_cast<unsigned char*>(buffer), read);
         total += read;
+        received(total);
     }
-    fflush(file);
-    fclose(file);
+    if (fflush(file) != 0) ok = false;
+    if (fclose(file) != 0) ok = false;
+    if (ok && total == expected_bytes) downloaded();
     http->Close();
     unsigned char digest[32];
     mbedtls_sha256_finish(&sha, digest);
@@ -175,7 +194,7 @@ bool GalleryStore::Load() {
     return true;
 }
 
-bool GalleryStore::Apply(const cJSON* params) {
+bool GalleryStore::Apply(const cJSON* params, const ProgressCallback& progress) {
     auto manifest = cJSON_IsObject(params) ? cJSON_GetObjectItem(params, "manifest") : nullptr;
     auto resource = cJSON_IsObject(manifest) ? cJSON_GetObjectItem(manifest, "resourceId") : nullptr;
     auto version = cJSON_IsObject(manifest) ? cJSON_GetObjectItem(manifest, "contentVersion") : nullptr;
@@ -186,6 +205,30 @@ bool GalleryStore::Apply(const cJSON* params) {
     const int count = cJSON_GetArraySize(files);
     const bool gifs = strcmp(type->valuestring, "GIF") == 0;
     if (count <= 0) return false;
+    Progress state;
+    state.resource_id = resource->valuestring;
+    state.content_version = version->valuestring;
+    state.stage = "DOWNLOADING";
+    state.total_files = static_cast<size_t>(count);
+    cJSON* entry = nullptr;
+    cJSON_ArrayForEach(entry, files) {
+        const auto bytes = cJSON_GetObjectItem(entry, "sizeBytes");
+        if (!cJSON_IsNumber(bytes) || !std::isfinite(bytes->valuedouble) ||
+            bytes->valuedouble < 1 || bytes->valuedouble > kMaxFileBytes ||
+            std::floor(bytes->valuedouble) != bytes->valuedouble) return false;
+        state.total_bytes += static_cast<size_t>(bytes->valuedouble);
+        if (state.total_bytes > kMaxTotalBytes) return false;
+    }
+    int64_t last_report_us = 0;
+    auto emit = [&](bool force) {
+        if (!progress) return;
+        const int64_t now = esp_timer_get_time();
+        if (!force && state.seq && now - last_report_us < 1000000) return;
+        ++state.seq;
+        last_report_us = now;
+        progress(state);
+    };
+    emit(true);
     std::vector<Item> next;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -222,11 +265,21 @@ bool GalleryStore::Apply(const cJSON* params) {
         if ((gifs && kind != "eaf" && kind != "gif") ||
             (!gifs && kind != "jpg" && kind != "jpeg")) return rollback();
         const size_t size = static_cast<size_t>(bytes->valuedouble);
+        ++state.current_file_index;
+        emit(true);
+        std::string expected_sha = sha->valuestring;
+        std::transform(expected_sha.begin(), expected_sha.end(), expected_sha.begin(), ::tolower);
         auto existing = std::find_if(next.begin(), next.end(), [&](const Item& item) {
             return item.item_id == id->valuestring;
         });
-        if (existing != next.end() && existing->bytes == static_cast<size_t>(bytes->valuedouble) &&
+        std::string existing_sha = existing != next.end() ? existing->sha256 : "";
+        std::transform(existing_sha.begin(), existing_sha.end(), existing_sha.begin(), ::tolower);
+        if (existing != next.end() && existing_sha == expected_sha && existing->bytes == static_cast<size_t>(bytes->valuedouble) &&
             existing->format == kind && ExistingFileMatches(*existing)) {
+            state.downloaded_bytes += size;
+            ++state.downloaded_files;
+            ++state.verified_files;
+            emit(true);
             continue;
         }
         if (existing != next.end()) {
@@ -246,10 +299,15 @@ bool GalleryStore::Apply(const cJSON* params) {
             ESP_LOGE(TAG, "Gallery storage reserve failed: path=%s bytes=%u", path.c_str(), static_cast<unsigned>(size));
             return rollback();
         }
-        if (!Download(url->valuestring, temporary, sha->valuestring, size, kind)) {
+        const size_t previous_bytes = state.downloaded_bytes;
+        if (!Download(url->valuestring, temporary, sha->valuestring, size, kind,
+                      [&](size_t received) { state.downloaded_bytes = previous_bytes + received; emit(false); },
+                      [&]() { ++state.downloaded_files; emit(true); })) {
             if (!temporary.empty()) std::remove(temporary.c_str());
             return rollback();
         }
+        ++state.verified_files;
+        emit(true);
         std::remove(path.c_str());
         if (std::rename(temporary.c_str(), path.c_str()) != 0) {
             ESP_LOGE(TAG, "Gallery rename failed: %s -> %s errno=%d", temporary.c_str(), path.c_str(), errno);
@@ -266,7 +324,11 @@ bool GalleryStore::Apply(const cJSON* params) {
     }
     auto interval = cJSON_GetObjectItem(manifest, "intervalSec");
     auto loop = cJSON_GetObjectItem(manifest, "loop");
+    state.stage = "VERIFYING";
+    emit(true);
     if (!ContentStorage::GetInstance().BeginTransferCommit()) return rollback();
+    state.stage = "APPLYING";
+    emit(true);
     if (!SaveManifest(resource->valuestring, version->valuestring,
                       cJSON_IsNumber(interval) ? interval->valueint : 5,
                       !cJSON_IsBool(loop) || cJSON_IsTrue(loop), next)) {

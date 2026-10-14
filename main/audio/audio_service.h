@@ -2,6 +2,7 @@
 #define AUDIO_SERVICE_H
 
 #include <memory>
+#include <array>
 #include <deque>
 #include <condition_variable>
 #include <chrono>
@@ -132,6 +133,7 @@ public:
     void PlaySound(const std::string_view& sound);
     bool ReadAudioData(std::vector<int16_t>& data, int sample_rate, int samples);
     void ResetDecoder();
+    std::array<size_t, 5> GetQueueSizes();
     void SetModelsList(srmodel_list_t* models_list);
 
 private:

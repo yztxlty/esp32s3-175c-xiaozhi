@@ -168,13 +168,20 @@ def test_actual_playback_checkpoint_reports_output_position_and_ignores_old_epoc
 #define ESP_LOGI(...)
 enum class MusicUiState {kPlaying,kPaused,kReady,kBuffering,kFailed};
 struct WebSocket {std::vector<std::string> sent;void Send(std::string s){sent.push_back(s);}};
+struct Player {uint32_t active_epoch=9,played_epoch=9,played_samples=1,played_ms=6012;
+ uint32_t GetActiveEpoch(){return active_epoch;} uint32_t GetPlayedEpoch(){return played_epoch;}
+ uint32_t GetPlayedSamples(){return played_samples;} uint32_t GetPlayedMs(){return played_ms;}};
 struct MusicClient {std::mutex mutex_;std::atomic_uint32_t stream_epoch_{9},expected_sequence_{2};
+ std::atomic_uint32_t position_ms_{34000};Player player_;
  std::atomic<MusicUiState> ui_state_{MusicUiState::kPlaying};std::string playback_id_="p1";bool connected_=true;
  std::unique_ptr<WebSocket> websocket_=std::make_unique<WebSocket>();std::function<void()> on_changed_;
  unsigned GetPositionMs(){return 34000+6012;}
  void ReportPlaybackState(const char*,uint32_t expected_epoch=0);};
 '''+body+r'''
 int main(){MusicClient c;c.ReportPlaybackState("PLAYING",8);assert(c.websocket_->sent.empty());
+ c.player_.active_epoch=8;c.ReportPlaybackState("PLAYING",9);assert(c.websocket_->sent.empty());
+ c.player_.active_epoch=9;c.player_.played_samples=0;c.ReportPlaybackState("PLAYING",9);assert(c.websocket_->sent.empty());
+ c.player_.played_samples=1;
  c.ReportPlaybackState("PLAYING",9);assert(c.websocket_->sent.size()==1);
  auto j=cJSON_Parse(c.websocket_->sent.back().c_str());assert(cJSON_GetObjectItem(j,"positionMs")->valueint==40012);cJSON_Delete(j);
  c.ui_state_=MusicUiState::kPaused;c.ReportPlaybackState("PAUSED");assert(c.websocket_->sent.size()==2);

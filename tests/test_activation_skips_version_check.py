@@ -88,7 +88,9 @@ def test_management_start_failure_is_recoverable_and_never_false_succeeds():
     assert "ota_->CheckVersion()" in recovery
     assert "InitializeManagementClient()" in recovery
     assert "xTaskCreateWithCaps" in management
-    assert "MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT" in management
+    # 管理线程读取 NVS；Flash 关闭缓存时栈仍必须可访问。
+    assert "MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT" in management
+    assert "MALLOC_CAP_SPIRAM" not in management
     assert "vTaskDeleteWithCaps" in management
     assert "started_ = false" in management
     assert "running_ = false" in management

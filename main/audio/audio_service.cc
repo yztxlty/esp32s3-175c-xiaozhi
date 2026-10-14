@@ -672,6 +672,12 @@ void AudioService::PlaySound(const std::string_view& ogg) {
     demuxer->Process(buf, size);
 }
 
+std::array<size_t, 5> AudioService::GetQueueSizes() {
+    std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+    return {audio_encode_queue_.size(), audio_decode_queue_.size(), audio_playback_queue_.size(),
+            audio_testing_queue_.size(), audio_send_queue_.size()};
+}
+
 bool AudioService::IsIdle() {
     std::lock_guard<std::mutex> lock(audio_queue_mutex_);
     return audio_encode_queue_.empty() && audio_decode_queue_.empty() && audio_playback_queue_.empty() && audio_testing_queue_.empty();

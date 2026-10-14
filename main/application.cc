@@ -899,6 +899,8 @@ void Application::InitializeManagementClient() {
                 cJSON_AddStringToObject(result, "requestId", request.c_str());
                 cJSON_AddStringToObject(result, "status", "FAILED");
                 cJSON_AddStringToObject(result, "errorCode", animation_apply ? "role_animation_device_busy" : "device_content_busy");
+                auto reported = cJSON_AddObjectToObject(result, "reported");
+                cJSON_AddStringToObject(reported, "animationBusyReason", "CONTENT_WORKER_ACTIVE");
                 char* body = cJSON_PrintUnformatted(reply);
                 if (body && management_client_) management_client_->Send(body);
                 if (body) cJSON_free(body);
@@ -938,6 +940,8 @@ void Application::InitializeManagementClient() {
                 cJSON_AddStringToObject(result, "requestId", request.c_str());
                 cJSON_AddStringToObject(result, "status", "FAILED");
                 cJSON_AddStringToObject(result, "errorCode", animation_apply ? "role_animation_device_busy" : "device_content_busy");
+                auto reported = cJSON_AddObjectToObject(result, "reported");
+                cJSON_AddStringToObject(reported, "animationBusyReason", "CONTENT_WORKER_ALLOCATION");
                 char* body = cJSON_PrintUnformatted(reply);
                 if (body && management_client_) management_client_->Send(body);
                 if (body) cJSON_free(body);
@@ -1021,6 +1025,8 @@ void Application::HandleCustomMessage(const cJSON* root) {
     size_t storage_reclaimed_bytes = 0;
     std::string deleted_gallery_item_id;
     const char* error_code = nullptr;
+    const char* busy_reason = nullptr;
+    DeviceState busy_device_state = kDeviceStateIdle;
     if (animation_worker_active_.load() && content_mutation) {
         error_code = "device_content_busy";
     } else if (FactoryReset::Pending() && strcmp(command->valuestring, "factoryReset") != 0) {
@@ -1123,8 +1129,10 @@ void Application::HandleCustomMessage(const cJSON* root) {
             error_code = "invalid_params";
         }
     } else if (strcmp(command->valuestring, "applyRoleAnimations") == 0) {
-        if (GetDeviceState() != kDeviceStateIdle || !audio_service_.IsIdle()) {
+        busy_device_state = GetDeviceState();
+        if (busy_device_state != kDeviceStateIdle || !audio_service_.IsIdle()) {
             error_code = "role_animation_device_busy";
+            busy_reason = busy_device_state != kDeviceStateIdle ? "DEVICE_STATE" : "AUDIO_QUEUE";
             ESP_LOGW(TAG, "Animation delivery deferred: device is handling audio or another operation, state=%d",
                      static_cast<int>(GetDeviceState()));
         } else {
@@ -1259,7 +1267,36 @@ void Application::HandleCustomMessage(const cJSON* root) {
         const bool restore_low_power = GetDeviceState() == kDeviceStateIdle;
         board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
         board.GetDisplay()->PrepareGalleryDownload();
-        succeeded = GalleryStore::GetInstance().Apply(params);
+        succeeded = GalleryStore::GetInstance().Apply(params, [this, request_id](const GalleryStore::Progress& progress) {
+            // 资源任务进度只走已认证管理连接，不混入语音通道。
+            if (!management_client_ || !management_client_->IsConnected()) return;
+            auto progress_response = cJSON_CreateObject();
+            cJSON_AddStringToObject(progress_response, "type", "custom");
+            auto result = cJSON_AddObjectToObject(progress_response, "payload");
+            cJSON_AddStringToObject(result, "requestId", request_id->valuestring);
+            cJSON_AddStringToObject(result, "status", "RUNNING");
+            auto detail = cJSON_AddObjectToObject(result, "progressDetail");
+            cJSON_AddStringToObject(detail, "resourceId", progress.resource_id.c_str());
+            cJSON_AddStringToObject(detail, "contentVersion", progress.content_version.c_str());
+            cJSON_AddStringToObject(detail, "stage", progress.stage.c_str());
+            cJSON_AddNumberToObject(detail, "seq", progress.seq);
+            cJSON_AddNumberToObject(detail, "downloadedBytes", progress.downloaded_bytes);
+            cJSON_AddNumberToObject(detail, "totalBytes", progress.total_bytes);
+            cJSON_AddNumberToObject(detail, "downloadedFiles", progress.downloaded_files);
+            cJSON_AddNumberToObject(detail, "verifiedFiles", progress.verified_files);
+            cJSON_AddNumberToObject(detail, "totalFiles", progress.total_files);
+            cJSON_AddNumberToObject(detail, "currentFileIndex", progress.current_file_index);
+            auto text = cJSON_PrintUnformatted(progress_response);
+            if (text) {
+                management_client_->Send(text);
+                ESP_LOGI(TAG, "Gallery progress request=%s stage=%s seq=%u bytes=%u/%u verified=%u/%u",
+                         request_id->valuestring, progress.stage.c_str(), static_cast<unsigned>(progress.seq),
+                         static_cast<unsigned>(progress.downloaded_bytes), static_cast<unsigned>(progress.total_bytes),
+                         static_cast<unsigned>(progress.verified_files), static_cast<unsigned>(progress.total_files));
+                cJSON_free(text);
+            }
+            cJSON_Delete(progress_response);
+        });
         RoleAnimationStore::GetInstance().Resume();
         board.GetDisplay()->RefreshGallery();
         if (restore_low_power) {
@@ -1336,6 +1373,15 @@ void Application::HandleCustomMessage(const cJSON* root) {
     }
     auto reported = cJSON_Parse(board.GetDeviceStatusJson().c_str());
     if (reported != nullptr) {
+        if (busy_reason != nullptr) {
+            cJSON_AddStringToObject(reported, "animationBusyReason", busy_reason);
+            cJSON_AddNumberToObject(reported, "animationDeviceState", static_cast<int>(busy_device_state));
+            const auto queues = audio_service_.GetQueueSizes();
+            const char* names[] = {"audioEncodeQueued", "audioDecodeQueued", "audioPlaybackQueued",
+                                   "audioTestingQueued", "audioSendQueued"};
+            for (size_t index = 0; index < queues.size(); ++index)
+                cJSON_AddNumberToObject(reported, names[index], queues[index]);
+        }
         if (succeeded && strcmp(command->valuestring, "applyRoleAnimations") == 0) {
             RoleAnimationStore::GetInstance().AddReported(reported, request_id->valuestring);
         }

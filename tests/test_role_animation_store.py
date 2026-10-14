@@ -121,7 +121,8 @@ def test_animation_delivery_refuses_active_voice_before_allocating_decoder_memor
     application = (ROOT / "main/application.cc").read_text()
     apply = application[application.index('strcmp(command->valuestring, "applyRoleAnimations")'):]
     apply = apply.split('strcmp(command->valuestring, "getRoleAnimations")', 1)[0]
-    assert 'GetDeviceState() != kDeviceStateIdle || !audio_service_.IsIdle()' in apply
+    assert 'busy_device_state = GetDeviceState();' in apply
+    assert 'busy_device_state != kDeviceStateIdle || !audio_service_.IsIdle()' in apply
     assert 'role_animation_device_busy' in apply
     assert apply.index('role_animation_device_busy') < apply.index('PrepareGalleryDownload()')
 

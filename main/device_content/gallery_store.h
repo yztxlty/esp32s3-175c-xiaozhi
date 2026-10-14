@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -17,10 +18,17 @@ public:
         size_t bytes = 0;
     };
 
+    struct Progress {
+        std::string resource_id, content_version, stage;
+        size_t seq = 0, downloaded_bytes = 0, total_bytes = 0;
+        size_t downloaded_files = 0, verified_files = 0, total_files = 0, current_file_index = 0;
+    };
+    using ProgressCallback = std::function<void(const Progress&)>;
+
     static GalleryStore& GetInstance();
 
     bool Load();
-    bool Apply(const cJSON* params);
+    bool Apply(const cJSON* params, const ProgressCallback& progress = {});
     bool DeleteItem(const std::string& item_id);
     void Reset();
     size_t Count() const;
