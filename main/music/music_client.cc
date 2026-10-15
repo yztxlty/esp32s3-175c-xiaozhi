@@ -168,6 +168,7 @@ bool MusicClient::Seek(uint32_t position_ms) {
     const auto state = ui_state_.load();
     if (state != MusicUiState::kPlaying && state != MusicUiState::kPaused &&
         state != MusicUiState::kBuffering) return false;
+    seek_position_ms_ = position_ms;
     const auto previous = stream_epoch_.exchange(0);
     const auto base = previous ? previous : seek_pending_.load();
     seek_pending_ = 0x80000000u | ((base & 0x7fffffffu) + 1);
@@ -327,11 +328,12 @@ void MusicClient::HandleText(const char* data, size_t size) {
         auto* discard = cJSON_GetObjectItem(root, "seekDiscardMs");
         auto* start_paused = cJSON_GetObjectItem(root, "startPaused");
         if (cJSON_IsNumber(epoch)) {
+            uint32_t pending_for_started = 0;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 if (seek_pending_ != 0 && cJSON_IsString(playback) && playback_id_ == playback->valuestring &&
                     epoch->valuedouble != seek_pending_.load()) { cJSON_Delete(root); return; }
-                seek_pending_ = 0;
+                pending_for_started = seek_pending_.load();
                 if (cJSON_IsString(playback)) playback_id_ = playback->valuestring;
                 stream_epoch_ = static_cast<uint32_t>(epoch->valuedouble);
                 if (cJSON_IsString(request)) resume_epoch_ = stream_epoch_.load();
@@ -355,6 +357,7 @@ void MusicClient::HandleText(const char* data, size_t size) {
                 requested_paused_ = cJSON_IsTrue(start_paused);
                 player_.Begin(started_epoch, cJSON_IsNumber(duration) ? duration->valueint : 60,
                               cJSON_IsNumber(discard) ? discard->valuedouble : 0, requested_paused_ || stop_pending_ != 0);
+                seek_pending_.compare_exchange_strong(pending_for_started, 0);
                 if (!running_) {
                     player_.Release();
                     stream_epoch_ = 0;

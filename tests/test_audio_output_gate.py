@@ -39,7 +39,7 @@ def test_initial_playlist_snapshot_is_acknowledged():
 def test_music_prefills_decoded_audio_time_in_native_psram_buffer():
     player = (ROOT / 'main/music/music_player.cc').read_text()
     assert 'xRingbufferCreateWithCaps' in player
-    assert 'kPrefillMs = 1500' in player
+    assert 'kPrefillMs = 2500' in player
     assert 'self->buffered_samples_.load()' in player
     assert 'self->queued_end_epoch_.load() != epoch' in player
 

@@ -43,7 +43,8 @@ struct PlaybackState {
     uint32_t epoch;
     const char* state;
 };
-constexpr int kPrefillMs = 1500;
+// 起播及欠载恢复先积累 2.5 秒音频，在既有 3 秒环形缓冲内保留网络抖动余量。
+constexpr int kPrefillMs = 2500;
 }
 
 MusicPlayer::MusicPlayer() : demuxer_(std::make_unique<OggDemuxer>()) {

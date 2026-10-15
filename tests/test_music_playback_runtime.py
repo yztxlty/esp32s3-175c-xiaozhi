@@ -33,7 +33,8 @@ constexpr TickType_t portMAX_DELAY=0xffffffff;
 #define MALLOC_CAP_SPIRAM 1
 #define MALLOC_CAP_8BIT 2
 #define ESP_LOGE(...) ((void)0)
-#define ESP_LOGW(...) ((void)0)
+inline std::atomic_int underruns{0};
+#define ESP_LOGW(tag, fmt, ...) do {if(std::strstr(fmt,"Music underrun"))++underruns;} while(0)
 #define ESP_LOGI(...) ((void)0)
 #define ESP_LOGD(...) ((void)0)
 inline void* heap_caps_malloc(size_t n, int) {return std::malloc(n);}
@@ -107,9 +108,16 @@ std::vector<uint8_t> stream(int n,uint8_t value){std::vector<uint8_t> head(19,0)
  auto p=page({head,{'O','p','u','s','T','a','g','s'}});auto audio=page(std::vector<std::vector<uint8_t>>(n,{value}));p.insert(p.end(),audio.begin(),audio.end());return p;}
 MusicPlayer* current_player=nullptr;
 void until(std::function<bool()> p){auto limit=std::chrono::steady_clock::now()+7s;while(!p()){current_player->DispatchState();assert(std::chrono::steady_clock::now()<limit);std::this_thread::sleep_for(1ms);}}
-int main(int argc,char** argv){std::string mode=argv[1];auto player=new MusicPlayer;std::atomic_bool completed=false,failed=false;
+int main(int argc,char** argv){std::string mode=argv[1];auto player=new MusicPlayer;std::atomic_bool completed=false,failed=false;std::atomic_int buffering=0;
  current_player=player;
- player->OnState([&](uint32_t epoch,const char* s){if(std::strcmp(s,"COMPLETED")==0)completed=true;if(std::strcmp(s,"FAILED")==0)failed=true;});
+ player->OnState([&](uint32_t epoch,const char* s){if(std::strcmp(s,"COMPLETED")==0)completed=true;if(std::strcmp(s,"FAILED")==0)failed=true;if(std::strcmp(s,"BUFFERING")==0)++buffering;});
+ if(mode=="startup_reserve"){
+   player->Begin(1,20);auto initial=stream(100,7);assert(player->Feed(initial.data(),initial.size(),1));
+   until([]{return decoded.load()==100;});std::this_thread::sleep_for(80ms);assert(written==0);
+   auto rest=page(std::vector<std::vector<uint8_t>>(60,{7}));assert(player->Feed(rest.data(),rest.size(),1));
+   until([]{return written.load()>=1;});assert(player->FeedEnd(1));until([&]{return completed.load();});assert(written==160);
+   delete player;std::_Exit(0);
+ }
  if(mode=="lifecycle"){
    assert(live_rings==0);assert(player->Prepare());assert(live_rings==1);
    player->Begin(1,20,0,true);auto chunk=stream(200,7);assert(player->Feed(chunk.data(),chunk.size(),1));
@@ -135,7 +143,7 @@ int main(int argc,char** argv){std::string mode=argv[1];auto player=new MusicPla
  }
  const bool trim_mode=mode.rfind("trim",0)==0;
  if(trim_mode&&mode!="trim_seek")ramp_decode=true;
- player->Begin(1,20,trim_mode&&mode!="trim_seek"?(mode=="trim_all"?80.0:25.5):0,mode=="trim_pause");auto data=stream(trim_mode&&mode!="trim_seek"?4:(mode=="tail"?3:(mode=="bounded"?240:120)),7);
+ player->Begin(1,20,trim_mode&&mode!="trim_seek"?(mode=="trim_all"?80.0:25.5):0,mode=="trim_pause");auto data=stream(trim_mode&&mode!="trim_seek"?4:(mode=="tail"?3:(mode=="bounded"?240:((mode=="jitter"||mode=="failure")?160:120))),7);
  if(mode=="seek"||mode=="trim_seek")hold_decode=true;
  assert(player->Feed(data.data(),data.size()));
  if(mode!="jitter" && mode!="failure")assert(player->FeedEnd());
@@ -160,12 +168,12 @@ int main(int argc,char** argv){std::string mode=argv[1];auto player=new MusicPla
  }else if(mode=="tail"){
    until([&]{return completed.load();});assert(written==3);
  }else if(mode=="jitter"){
-   until([]{return written.load()>=1;});auto before=written.load();
-   // 已缓冲后，模拟云端 600ms 没有新数据；输出仍应连续。
-   std::this_thread::sleep_for(600ms);assert(written.load()>=before+20);
+   until([]{return written.load()>=1;});auto before=written.load();auto previous_buffering=buffering.load();
+   // 已缓冲后，模拟云端 2 秒没有新数据；输出仍应连续。
+   std::this_thread::sleep_for(2000ms);player->DispatchState();assert(written.load()>before);assert(buffering==previous_buffering);
    auto next=page(std::vector<std::vector<uint8_t>>(120,{7}));assert(player->Feed(next.data(),next.size()));assert(player->FeedEnd());
-   until([&]{return completed.load();});assert(written==240);
-   std::lock_guard l(samples_mutex);for(size_t i=1;i<output_times.size();++i)assert(output_times[i]-output_times[i-1]<80ms);
+   until([&]{return completed.load();});assert(written==280);
+   assert(underruns==0);
  }else if(mode=="bounded"){
    until([]{return written.load()>=1;});player->Pause();std::this_thread::sleep_for(100ms);
    assert(decoded.load()-written.load()<=160);assert(decoded.load()<240);
@@ -200,9 +208,9 @@ def playback_binary():
     return binary
 
 
-@pytest.mark.parametrize('mode', ['lifecycle', 'burst_seek', 'pause', 'seek', 'prefetch', 'tail', 'jitter', 'bounded', 'failure', 'trim', 'trim_pause', 'trim_all', 'trim_seek'])
+@pytest.mark.parametrize('mode', ['startup_reserve', 'lifecycle', 'burst_seek', 'pause', 'seek', 'prefetch', 'tail', 'jitter', 'bounded', 'failure', 'trim', 'trim_pause', 'trim_all', 'trim_seek'])
 def test_music_runtime(playback_binary, mode):
-    subprocess.run([str(playback_binary), mode], check=True, timeout=8)
+    subprocess.run([str(playback_binary), mode], check=True, timeout=12 if mode=="jitter" else 8)
 
 
 def test_fast_seek_reply_cannot_be_cancelled_after_send(tmp_path):
@@ -215,7 +223,7 @@ def test_fast_seek_reply_cannot_be_cancelled_after_send(tmp_path):
 enum class MusicUiState {kPlaying,kPaused,kBuffering,kReady,kFailed};
 struct MusicClient {
  std::atomic<MusicUiState> ui_state_{MusicUiState::kPlaying};
- std::atomic_uint32_t stream_epoch_{1};std::atomic_uint32_t seek_pending_{0};
+ std::atomic_uint32_t stream_epoch_{1};std::atomic_uint32_t seek_pending_{0},seek_position_ms_{0};
  struct Player {bool active=true;void Stop(){active=false;}} player_;
  bool Seek(uint32_t);
  void SetUiState(MusicUiState s){ui_state_=s;}
@@ -230,3 +238,33 @@ int main(){MusicClient client;assert(client.Seek(30000));assert(client.stream_ep
     binary = tmp_path / 'seek'
     subprocess.run(['c++', '-std=c++17', str(cpp), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
+
+
+def test_pending_seek_position_never_snaps_back_to_previous_audio(tmp_path):
+    source=(ROOT/'main/music/music_client.cc').read_text()
+    header=(ROOT/'main/music/music_client.h').read_text()
+    seek=source[source.index('bool MusicClient::Seek('):source.index('bool MusicClient::RequestStop(')]
+    getter=header[header.index('    uint32_t GetPositionMs()'):header.index('    void OnPlaylist(')]
+    cpp=tmp_path/'seek_position.cc'
+    cpp.write_text(r'''
+#include <atomic>
+#include <cassert>
+#include <string>
+enum class MusicUiState{kPlaying,kPaused,kBuffering,kFailed};
+struct MusicClient {
+ std::atomic<MusicUiState> ui_state_{MusicUiState::kPlaying};
+ std::atomic_uint32_t stream_epoch_{7},seek_pending_{0},seek_position_ms_{0},position_ms_{10000};
+ struct Player{void Stop(){}uint32_t GetPlayedMs() const{return 15000;}} player_;
+ bool Seek(uint32_t);
+ void SetUiState(MusicUiState s){ui_state_=s;}
+ bool Send(const std::string&){return true;}
+''' + getter + r'''
+};
+''' + seek + r'''
+int main(){MusicClient c;assert(c.GetPositionMs()==25000);assert(c.Seek(120000));
+ for(int i=0;i<20;++i)assert(c.GetPositionMs()==120000);
+ assert(c.Seek(5000));assert(c.GetPositionMs()==5000);}
+''')
+    binary=tmp_path/'seek_position'
+    subprocess.run(['c++','-std=c++17',str(cpp),'-o',str(binary)],check=True)
+    subprocess.run([str(binary)],check=True)

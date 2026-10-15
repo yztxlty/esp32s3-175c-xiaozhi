@@ -40,7 +40,7 @@ public:
     std::vector<MusicTrackInfo> GetTracks() const;
     size_t GetSelectedIndex() const;
     MusicUiState GetUiState() const { return ui_state_.load(); }
-    uint32_t GetPositionMs() const { return position_ms_.load() + player_.GetPlayedMs(); }
+    uint32_t GetPositionMs() const { return seek_pending_ != 0 ? seek_position_ms_.load() : position_ms_.load() + player_.GetPlayedMs(); }
     void OnPlaylist(std::function<void()> callback) { on_playlist_ = std::move(callback); }
     void OnChanged(std::function<void()> callback) { on_changed_ = std::move(callback); }
 
@@ -67,6 +67,7 @@ private:
     std::atomic_uint32_t stop_pending_{0};
     std::atomic_bool requested_paused_{false};
     std::atomic_uint32_t seek_pending_{0};
+    std::atomic_uint32_t seek_position_ms_{0};
     std::atomic_bool busy_{false};
     std::atomic_bool availability_known_{false};
     std::atomic<MusicUiState> ui_state_{MusicUiState::kDisconnected};

@@ -122,7 +122,7 @@ bool cJSON_IsString(cJSON* p){return p&&p->valuestring;}
 void cJSON_Delete(Root*){}
 enum class MusicUiState{kPlaying,kPaused,kBuffering,kFailed};
 struct MusicClient {
- std::mutex mutex_;std::string resume_request_id_,playback_id_="active";std::atomic_uint32_t stream_epoch_{7},stop_pending_{0};std::atomic_uint32_t seek_pending_{0};bool accepted=false;bool resume_sent_=false;std::atomic_uint32_t resume_epoch_{0};
+ std::mutex mutex_;std::string resume_request_id_,playback_id_="active";std::atomic_uint32_t stream_epoch_{7},stop_pending_{0};std::atomic_uint32_t seek_pending_{0},seek_position_ms_{0};bool accepted=false;bool resume_sent_=false;std::atomic_uint32_t resume_epoch_{0};
  std::atomic<MusicUiState> ui_state_{MusicUiState::kPlaying};
  struct Player {void Stop(){}} player_;
  void SetUiState(MusicUiState state){ui_state_=state;}
@@ -184,5 +184,28 @@ int main(){Root error;Client active;active.Receive(&error);assert(active.accepte
 }
 ''')
     binary=tmp_path/'seek_error'
+    subprocess.run(['c++','-std=c++17',str(cpp),'-o',str(binary)],check=True)
+    subprocess.run([str(binary)],check=True)
+
+
+def test_older_begin_completion_cannot_clear_new_seek_target(tmp_path):
+    source=(ROOT/'main/music/music_client.cc').read_text()
+    start=source.index('requested_paused_ || stop_pending_ != 0);')+len('requested_paused_ || stop_pending_ != 0);')
+    completion=source[start:source.index('                if (!running_)',start)]
+    cpp=tmp_path/'begin_completion.cc'
+    cpp.write_text(r'''
+#include <atomic>
+#include <cassert>
+#include <cstdint>
+struct Client {std::atomic_uint32_t seek_pending_{0};
+ void FinishBegin(uint32_t pending_for_started){
+''' + completion + r'''
+ }
+};
+int main(){Client c;c.seek_pending_=42;c.FinishBegin(41);assert(c.seek_pending_==42);
+ c.FinishBegin(42);assert(c.seek_pending_==0);
+ c.seek_pending_=43;c.FinishBegin(0);assert(c.seek_pending_==43);}
+''')
+    binary=tmp_path/'begin_completion'
     subprocess.run(['c++','-std=c++17',str(cpp),'-o',str(binary)],check=True)
     subprocess.run([str(binary)],check=True)
