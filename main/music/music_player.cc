@@ -59,6 +59,8 @@ bool MusicPlayer::Prepare() {
 }
 
 bool MusicPlayer::PrepareLocked() {
+    // 音乐保持空闲业务状态，但突发预取不能使用最大 Wi-Fi 省电模式。
+    Board::GetInstance().SetMusicPerformanceMode(true);
     if (available_) return true;
     running_ = true;
     // 有界压缩音频预缓存：最多 256 KiB，吸收网络突发，避免解码背压阻塞控制消息。
@@ -112,6 +114,7 @@ void MusicPlayer::ReleaseLocked() {
     queued_end_epoch_ = 0;
     played_samples_ = 0;
     played_ms_ = 0;
+    Board::GetInstance().SetMusicPerformanceMode(false);
     ESP_LOGI(TAG, "Music cache released");
 }
 

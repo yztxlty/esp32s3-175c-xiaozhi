@@ -381,6 +381,20 @@ std::string WifiBoard::GetBoardJson() {
 }
 
 void WifiBoard::SetPowerSaveLevel(PowerSaveLevel level) {
+    std::lock_guard<std::mutex> lock(power_save_mutex_);
+    requested_power_save_level_ = level;
+    ApplyPowerSaveLevelLocked();
+}
+
+void WifiBoard::SetMusicPerformanceMode(bool enabled) {
+    std::lock_guard<std::mutex> lock(power_save_mutex_);
+    music_performance_mode_ = enabled;
+    ApplyPowerSaveLevelLocked();
+}
+
+void WifiBoard::ApplyPowerSaveLevelLocked() {
+    // 音乐临时提高网络性能，释放时恢复其它业务最近请求，互不覆盖。
+    const auto level = music_performance_mode_ ? PowerSaveLevel::PERFORMANCE : requested_power_save_level_;
     WifiPowerSaveLevel wifi_level;
     switch (level) {
         case PowerSaveLevel::LOW_POWER:

@@ -81,7 +81,10 @@ constexpr int kDeviceStateIdle=0;
 struct Application{static Application& GetInstance(){static Application a;return a;}int GetDeviceState(){return device_state;}};
 struct Codec{bool output_enabled(){return true;}void EnableOutput(bool){}int output_sample_rate(){return 24000;}
  void OutputData(std::vector<int16_t>& pcm){ {std::lock_guard l(samples_mutex);samples.push_back(pcm[0]);pcm_lengths.push_back(pcm.size());output_times.push_back(std::chrono::steady_clock::now());}++written;std::this_thread::sleep_for(std::chrono::microseconds(pcm.size()*1000000/24000));}};
-struct Board{static Board& GetInstance(){static Board b;return b;}Codec* GetAudioCodec(){static Codec c;return &c;}};
+enum class PowerSaveLevel {LOW_POWER, PERFORMANCE};
+inline std::atomic<PowerSaveLevel> power_level{PowerSaveLevel::LOW_POWER};
+inline std::atomic_bool music_performance{false};
+struct Board{void SetMusicPerformanceMode(bool enabled){music_performance=enabled;}static Board& GetInstance(){static Board b;return b;}Codec* GetAudioCodec(){static Codec c;return &c;}};
 using esp_opus_dec_frame_duration_t=int;
 constexpr int ESP_OPUS_DEC_FRAME_DURATION_5_MS=5,ESP_OPUS_DEC_FRAME_DURATION_10_MS=10,ESP_OPUS_DEC_FRAME_DURATION_20_MS=20,ESP_OPUS_DEC_FRAME_DURATION_40_MS=40,ESP_OPUS_DEC_FRAME_DURATION_60_MS=60;
 constexpr int ESP_AUDIO_MONO=1,ESP_AUDIO_ERR_OK=0,ESP_AUDIO_DEC_RECOVERY_NONE=0;
@@ -111,6 +114,14 @@ void until(std::function<bool()> p){auto limit=std::chrono::steady_clock::now()+
 int main(int argc,char** argv){std::string mode=argv[1];auto player=new MusicPlayer;std::atomic_bool completed=false,failed=false;std::atomic_int buffering=0;
  current_player=player;
  player->OnState([&](uint32_t epoch,const char* s){if(std::strcmp(s,"COMPLETED")==0)completed=true;if(std::strcmp(s,"FAILED")==0)failed=true;if(std::strcmp(s,"BUFFERING")==0)++buffering;});
+ if(mode=="music_power"){
+   assert(player->Prepare());assert(music_performance);
+   player->Begin(1,20);player->Stop();assert(music_performance);
+   player->Release();assert(!music_performance);
+   assert(player->Prepare());assert(music_performance);
+   device_state=1;player->Release();assert(!music_performance);
+   delete player;std::_Exit(0);
+ }
  if(mode=="startup_reserve"){
    player->Begin(1,20);auto initial=stream(100,7);assert(player->Feed(initial.data(),initial.size(),1));
    until([]{return decoded.load()==100;});std::this_thread::sleep_for(80ms);assert(written==0);
@@ -208,7 +219,7 @@ def playback_binary():
     return binary
 
 
-@pytest.mark.parametrize('mode', ['startup_reserve', 'lifecycle', 'burst_seek', 'pause', 'seek', 'prefetch', 'tail', 'jitter', 'bounded', 'failure', 'trim', 'trim_pause', 'trim_all', 'trim_seek'])
+@pytest.mark.parametrize('mode', ['music_power', 'startup_reserve', 'lifecycle', 'burst_seek', 'pause', 'seek', 'prefetch', 'tail', 'jitter', 'bounded', 'failure', 'trim', 'trim_pause', 'trim_all', 'trim_seek'])
 def test_music_runtime(playback_binary, mode):
     subprocess.run([str(playback_binary), mode], check=True, timeout=12 if mode=="jitter" else 8)
 

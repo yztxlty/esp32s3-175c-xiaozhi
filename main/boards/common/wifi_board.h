@@ -5,9 +5,14 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/event_groups.h>
 #include <esp_timer.h>
+#include <mutex>
 
 class WifiBoard : public Board {
 protected:
+    std::mutex power_save_mutex_;
+    PowerSaveLevel requested_power_save_level_ = PowerSaveLevel::LOW_POWER;
+    bool music_performance_mode_ = false;
+    void ApplyPowerSaveLevelLocked();
     esp_timer_handle_t connect_timer_ = nullptr;
     bool in_config_mode_ = false;
     NetworkEventCallback network_event_callback_ = nullptr;
@@ -52,6 +57,7 @@ public:
     virtual void SetNetworkEventCallback(NetworkEventCallback callback) override;
     virtual const char* GetNetworkStateIcon() override;
     virtual void SetPowerSaveLevel(PowerSaveLevel level) override;
+    void SetMusicPerformanceMode(bool enabled) override;
     virtual AudioCodec* GetAudioCodec() override { return nullptr; }
     virtual std::string GetDeviceStatusJson() override;
     
