@@ -6,6 +6,7 @@
 #include "settings.h"
 #include "assets.h"
 #include "assets/lang_config.h"
+#include "storage/content_storage.h"
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -406,6 +407,14 @@ std::string WifiBoard::GetDeviceStatusJson() {
     cJSON_AddStringToObject(root, "productKey", "ESP32S3");
     cJSON_AddStringToObject(root, "hardwareVersion", BOARD_NAME);
     cJSON_AddStringToObject(root, "firmwareVersion", esp_app_get_description()->version);
+#if CONFIG_BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_AMOLED_1_75 || CONFIG_BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_AMOLED_1_75C
+    const auto gallery_storage_health = ContentStorage::GetInstance().GetHealth();
+    const auto gallery_storage = ContentStorage::GetInstance().GetStats();
+    cJSON_AddBoolToObject(root, "galleryStorageReady", gallery_storage_health == ContentStorage::Health::Ready);
+    cJSON_AddNumberToObject(root, "galleryTotalBytes", static_cast<double>(gallery_storage.gallery_total_bytes));
+    cJSON_AddNumberToObject(root, "galleryUsedBytes", static_cast<double>(gallery_storage.gallery_bytes));
+    cJSON_AddNumberToObject(root, "galleryFreeBytes", static_cast<double>(gallery_storage.gallery_free_bytes));
+#endif
 
     Settings companion("companion", false);
     auto active_role_id = companion.GetString("active_role");

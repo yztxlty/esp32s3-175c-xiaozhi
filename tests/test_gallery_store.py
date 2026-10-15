@@ -176,3 +176,13 @@ def test_gallery_reports_exact_device_inventory_after_every_mutation():
     assert 'galleryItems' in handler
     assert 'itemId' in handler
     assert 'sha256' in handler
+
+
+def test_esp32s3_status_reports_live_gallery_partition_capacity():
+    board = (ROOT / 'main/boards/common/wifi_board.cc').read_text(encoding='utf-8')
+    assert '#include "storage/content_storage.h"' in board
+    assert 'galleryStorageReady' in board
+    assert 'galleryTotalBytes' in board
+    assert 'galleryUsedBytes' in board
+    assert 'galleryFreeBytes' in board
+    assert 'storage.gallery_free_bytes' in board
