@@ -21,6 +21,8 @@ public:
     MusicPlayer();
     ~MusicPlayer();
 
+    bool Prepare();
+    void Release();
     void Begin(uint32_t epoch, int frame_duration_ms, double discard_ms = 0, bool start_paused = false);
     bool Feed(const uint8_t* data, size_t size, uint32_t expected_epoch = 0);
     bool FeedEnd(uint32_t expected_epoch = 0);
@@ -35,6 +37,10 @@ public:
     uint32_t GetPlayedMs() const { return played_ms_.load(); }
 
 private:
+    std::mutex lifecycle_mutex_;
+    std::mutex feed_mutex_;
+    bool PrepareLocked();
+    void ReleaseLocked();
     std::unique_ptr<OggDemuxer> demuxer_;
     QueueHandle_t queue_ = nullptr;
     RingbufHandle_t pcm_buffer_ = nullptr;

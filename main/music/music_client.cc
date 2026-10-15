@@ -52,6 +52,8 @@ void MusicClient::Start() {
 }
 
 void MusicClient::Stop() {
+    running_ = false;
+    stop_pending_ = true;
     ReportPlaybackState("STOPPED", stream_epoch_.load());
     SetUiState(MusicUiState::kDisconnected);
     running_ = false;
@@ -59,7 +61,7 @@ void MusicClient::Stop() {
         std::lock_guard<std::mutex> task_lock(task_mutex_);
         if (task_ != nullptr) xTaskNotifyGive(task_);
     }
-    player_.Stop();
+    player_.Release();
     std::unique_ptr<WebSocket> websocket;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -98,8 +100,10 @@ bool MusicClient::PlaySelected() {
         if (tracks_.empty()) return false;
         id = tracks_[selected_index_].id;
     }
+    if (!player_.Prepare()) { SetUiState(MusicUiState::kFailed); return false; }
+    SetUiState(MusicUiState::kBuffering);
     const bool sent = Send("{\"type\":\"music.playback.request\",\"trackId\":\"" + id + "\"}");
-    if (sent) SetUiState(MusicUiState::kBuffering);
+    if (!sent) { player_.Release(); SetUiState(MusicUiState::kFailed); }
     return sent;
 }
 
@@ -173,10 +177,39 @@ bool MusicClient::Seek(uint32_t position_ms) {
     return sent;
 }
 
+bool MusicClient::RequestStop(const char* reason) {
+    stop_pending_.fetch_add(1);
+    player_.Release();
+    const bool sent = Send(std::string("{\"type\":\"music.playback.stop\",\"reason\":\"") + reason + "\"}");
+    if (!sent) {
+        auto pending = stop_pending_.load();
+        while (pending && !stop_pending_.compare_exchange_weak(pending, pending - 1)) {}
+    }
+    return sent;
+}
+
+bool MusicClient::HandleStopAcknowledgement(uint32_t stopped_epoch) {
+    auto pending = stop_pending_.load();
+    if (!pending) return false;
+    while (pending && !stop_pending_.compare_exchange_weak(pending, pending - 1)) {}
+    if (!pending) return false;
+    const auto current = stream_epoch_.load();
+    if (current == 0 || (stopped_epoch && stopped_epoch == current)) {
+        player_.Release();
+        stream_epoch_ = 0;
+        expected_sequence_ = 0;
+        SetUiState(MusicUiState::kReady);
+    } else if (pending == 1) {
+        // App 并发发起的新流可能先于旧流停止确认到达，按代次保留，不能误丢。
+        SetUiState(requested_paused_ ? MusicUiState::kPaused : MusicUiState::kBuffering);
+        if (!requested_paused_) player_.Resume();
+    }
+    return true;
+}
+
 bool MusicClient::StopPlayback() {
     ReportPlaybackState("STOPPED", stream_epoch_.load());
-    const bool sent = Send("{\"type\":\"music.playback.stop\",\"reason\":\"user\"}");
-    player_.Stop();
+    const bool sent = RequestStop("user");
     if (sent) SetUiState(MusicUiState::kReady);
     return sent;
 }
@@ -193,7 +226,7 @@ void MusicClient::SetBusy(bool busy) {
         const auto active_epoch = stream_epoch_.load();
         if (active_epoch != 0) ReportPlaybackState("STOPPED", active_epoch);
         player_.Stop();
-        if (active_epoch != 0) Send("{\"type\":\"music.playback.stop\",\"reason\":\"voice_busy\"}");
+        if (active_epoch != 0) RequestStop("voice_busy");
     }
     Send(std::string("{\"type\":\"music.availability\",\"busy\":") + (busy ? "true}" : "false}"));
 }
@@ -212,6 +245,14 @@ void MusicClient::HandleText(const char* data, size_t size) {
     cJSON* root = cJSON_ParseWithLength(data, size);
     auto* type = root ? cJSON_GetObjectItem(root, "type") : nullptr;
     if (!cJSON_IsString(type)) { cJSON_Delete(root); return; }
+    if (strcmp(type->valuestring, "music.playback.stopped") == 0) {
+        auto* stopped_epoch = cJSON_GetObjectItem(root, "streamEpoch");
+        if (HandleStopAcknowledgement(cJSON_IsNumber(stopped_epoch)
+                ? static_cast<uint32_t>(stopped_epoch->valuedouble) : 0)) {
+            cJSON_Delete(root);
+            return;
+        }
+    }
     const bool stream_control = strcmp(type->valuestring, "music.playback.stopped") == 0 ||
         strcmp(type->valuestring, "music.playback.paused") == 0 ||
         strcmp(type->valuestring, "music.playback.resumed") == 0 || strcmp(type->valuestring, "music.error") == 0;
@@ -262,6 +303,7 @@ void MusicClient::HandleText(const char* data, size_t size) {
             Send("{\"type\":\"music.playlist.applied\",\"revision\":" + std::to_string(revision->valueint) + "}");
         }
     } else if (strcmp(type->valuestring, "music.playback.started") == 0) {
+        if (!running_) { cJSON_Delete(root); return; }
         auto* request = cJSON_GetObjectItem(root, "requestId");
         if (cJSON_IsString(request)) {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -293,11 +335,24 @@ void MusicClient::HandleText(const char* data, size_t size) {
             if (busy_.load()) {
                 ReportPlaybackState("STOPPED", stream_epoch_.load());
                 stream_epoch_ = 0;
-                Send("{\"type\":\"music.playback.stop\",\"reason\":\"voice_busy\"}");
+                RequestStop("voice_busy");
             } else {
                 const auto started_epoch = stream_epoch_.load();
+                requested_paused_ = cJSON_IsTrue(start_paused);
                 player_.Begin(started_epoch, cJSON_IsNumber(duration) ? duration->valueint : 60,
-                              cJSON_IsNumber(discard) ? discard->valuedouble : 0, cJSON_IsTrue(start_paused));
+                              cJSON_IsNumber(discard) ? discard->valuedouble : 0, requested_paused_ || stop_pending_ != 0);
+                if (!running_) {
+                    player_.Release();
+                    stream_epoch_ = 0;
+                    cJSON_Delete(root);
+                    return;
+                }
+                // 停止确认前仅缓存不出声；确认按流代次释放旧流或继续 App 新播放。
+                if (stop_pending_) {
+                    player_.Pause();
+                    cJSON_Delete(root);
+                    return;
+                }
                 if (started_epoch == stream_epoch_.load() && player_.GetActiveEpoch() == started_epoch)
                     SetUiState(cJSON_IsTrue(start_paused) ? MusicUiState::kPaused : MusicUiState::kBuffering);
             }
@@ -308,12 +363,16 @@ void MusicClient::HandleText(const char* data, size_t size) {
         expected_sequence_ = 0;
         SetUiState(MusicUiState::kReady);
     } else if (strcmp(type->valuestring, "music.playback.paused") == 0) {
+        requested_paused_ = true;
         player_.Pause();
         SetUiState(MusicUiState::kPaused);
         ReportPlaybackState("PAUSED", stream_epoch_.load());
     } else if (strcmp(type->valuestring, "music.playback.resumed") == 0) {
-        SetUiState(MusicUiState::kBuffering);
-        player_.Resume();
+        requested_paused_ = false;
+        if (!stop_pending_) {
+            SetUiState(MusicUiState::kBuffering);
+            player_.Resume();
+        }
     } else if (strcmp(type->valuestring, "music.error") == 0) {
         auto* request = cJSON_GetObjectItem(root, "requestId");
         if (cJSON_IsString(request)) {
@@ -342,7 +401,7 @@ void MusicClient::HandleBinary(const uint8_t* data, size_t size) {
     if (frame.sequence != expected || !expected_sequence_.compare_exchange_strong(expected, expected + 1)) {
         if (frame.epoch != stream_epoch_.load()) return;
         ReportPlaybackState("FAILED", frame.epoch);
-        Send("{\"type\":\"music.playback.stop\",\"reason\":\"sequence_gap\"}");
+        RequestStop("sequence_gap");
         stream_epoch_ = 0;
         expected_sequence_ = 0;
         player_.Stop();
@@ -352,7 +411,7 @@ void MusicClient::HandleBinary(const uint8_t* data, size_t size) {
     if (!accepted) {
         if (frame.epoch != stream_epoch_.load()) return;
         ReportPlaybackState("FAILED", frame.epoch);
-        Send("{\"type\":\"music.playback.stop\",\"reason\":\"buffer_failed\"}");
+        RequestStop("buffer_failed");
         stream_epoch_ = 0;
         expected_sequence_ = 0;
         player_.Stop();
@@ -410,7 +469,7 @@ void MusicClient::Run(void* arg) {
             else self->HandleText(data, size);
         });
         websocket->OnDisconnected([self]() {
-            self->player_.Stop();
+            self->player_.Release();
             self->SetUiState(MusicUiState::kDisconnected);
             std::lock_guard<std::mutex> lock(self->mutex_);
             self->connected_ = false;
@@ -426,6 +485,7 @@ void MusicClient::Run(void* arg) {
             self->connected_ = true;
         }
         { std::lock_guard<std::mutex> lock(self->mutex_); self->playlist_received_ = false; }
+        self->stop_pending_ = false;
         self->SetUiState(MusicUiState::kReady);
         retry = 2;
         self->Send("{\"type\":\"music.hello\"}");

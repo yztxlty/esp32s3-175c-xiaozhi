@@ -56,10 +56,11 @@ inline int xTaskCreateWithCaps(void(*f)(void*),const char*,size_t,void* p,int,Ta
 inline void vTaskDeleteWithCaps(void*){}
 inline void vTaskDelay(TickType_t t){std::this_thread::sleep_for(std::chrono::milliseconds(t));}
 inline TickType_t xTaskGetTickCount(){return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();}
+inline std::atomic_int live_rings{0};
 struct Ring {std::mutex m;std::condition_variable cv;size_t cap,used=0;struct Item{void* p;size_t n;bool ready;};std::deque<Item> items;std::unordered_map<void*,size_t> acquired;};
 using RingbufHandle_t=Ring*;
 constexpr int RINGBUF_TYPE_NOSPLIT=0;
-inline Ring* xRingbufferCreateWithCaps(size_t n,int,int){auto r=new Ring;r->cap=n;return r;}
+inline Ring* xRingbufferCreateWithCaps(size_t n,int,int){auto r=new Ring;r->cap=n;++live_rings;return r;}
 inline int xRingbufferSendAcquire(Ring* r,void** p,size_t n,TickType_t t){std::unique_lock l(r->m);if(!wait_for(l,r->cv,t,[&]{return r->used+n+8<=r->cap;}))return 0;
  *p=std::malloc(n);r->used+=n+8;r->items.push_back({*p,n,false});return 1;}
 inline int xRingbufferSendComplete(Ring* r,void* p){std::lock_guard l(r->m);for(auto& i:r->items)if(i.p==p)i.ready=true;r->cv.notify_all();return 1;}
@@ -67,7 +68,7 @@ inline void* xRingbufferReceive(Ring* r,size_t* n,TickType_t t){std::unique_lock
  auto i=r->items.front();r->items.pop_front();*n=i.n;r->acquired[i.p]=i.n;return i.p;}
 inline void vRingbufferReturnItem(Ring* r,void* p){std::lock_guard l(r->m);
  r->used-=r->acquired.at(p)+8;r->acquired.erase(p);std::free(p);r->cv.notify_all();}
-inline void vRingbufferDeleteWithCaps(Ring* r){delete r;}
+inline void vRingbufferDeleteWithCaps(Ring* r){for(auto& i:r->items)std::free(i.p);delete r;--live_rings;}
 inline std::atomic_int decoded{0}, written{0}, device_state{0};
 inline std::atomic_bool hold_decode{false}, decode_held{false}, fail_decode{false};
 inline std::mutex samples_mutex;
@@ -109,6 +110,29 @@ void until(std::function<bool()> p){auto limit=std::chrono::steady_clock::now()+
 int main(int argc,char** argv){std::string mode=argv[1];auto player=new MusicPlayer;std::atomic_bool completed=false,failed=false;
  current_player=player;
  player->OnState([&](uint32_t epoch,const char* s){if(std::strcmp(s,"COMPLETED")==0)completed=true;if(std::strcmp(s,"FAILED")==0)failed=true;});
+ if(mode=="lifecycle"){
+   assert(live_rings==0);assert(player->Prepare());assert(live_rings==1);
+   player->Begin(1,20,0,true);auto chunk=stream(200,7);assert(player->Feed(chunk.data(),chunk.size(),1));
+   until([]{return decoded.load()>=150;});player->Release();assert(live_rings==0);
+   assert(!player->Feed(chunk.data(),chunk.size(),1));
+   player->Begin(2,20);auto next=stream(4,9);assert(player->Feed(next.data(),next.size(),2));assert(player->FeedEnd(2));
+   until([&]{return completed.load();});{std::lock_guard l(samples_mutex);assert(samples.size()==4);for(auto value:samples)assert(value==9);}
+   player->Release();assert(live_rings==0);delete player;std::_Exit(0);
+ }
+ if(mode=="burst_seek"){
+   player->Begin(1,20,0,true);auto initial=stream(200,7);assert(player->Feed(initial.data(),initial.size(),1));
+   until([]{return decoded.load()>=150;});
+   auto chunk=page(std::vector<std::vector<uint8_t>>(20,{7}));
+   for(int i=0;i<32;i++){
+     auto start=std::chrono::steady_clock::now();assert(player->Feed(chunk.data(),chunk.size(),1));
+     assert(std::chrono::steady_clock::now()-start<50ms);
+   }
+   assert(written==0);player->Begin(2,20);auto next=stream(4,9);
+   assert(player->Feed(next.data(),next.size(),2));assert(player->FeedEnd(2));
+   until([&]{return completed.load();});
+   {std::lock_guard l(samples_mutex);assert(samples.size()==4);for(auto value:samples)assert(value==9);}
+   delete player;std::_Exit(0);
+ }
  const bool trim_mode=mode.rfind("trim",0)==0;
  if(trim_mode&&mode!="trim_seek")ramp_decode=true;
  player->Begin(1,20,trim_mode&&mode!="trim_seek"?(mode=="trim_all"?80.0:25.5):0,mode=="trim_pause");auto data=stream(trim_mode&&mode!="trim_seek"?4:(mode=="tail"?3:(mode=="bounded"?240:120)),7);
@@ -176,14 +200,14 @@ def playback_binary():
     return binary
 
 
-@pytest.mark.parametrize('mode', ['pause', 'seek', 'prefetch', 'tail', 'jitter', 'bounded', 'failure', 'trim', 'trim_pause', 'trim_all', 'trim_seek'])
+@pytest.mark.parametrize('mode', ['lifecycle', 'burst_seek', 'pause', 'seek', 'prefetch', 'tail', 'jitter', 'bounded', 'failure', 'trim', 'trim_pause', 'trim_all', 'trim_seek'])
 def test_music_runtime(playback_binary, mode):
     subprocess.run([str(playback_binary), mode], check=True, timeout=8)
 
 
 def test_fast_seek_reply_cannot_be_cancelled_after_send(tmp_path):
     source = (ROOT / 'main/music/music_client.cc').read_text(encoding='utf-8')
-    method = source[source.index('bool MusicClient::Seek('):source.index('bool MusicClient::StopPlayback(')]
+    method = source[source.index('bool MusicClient::Seek('):source.index('bool MusicClient::RequestStop(')]
     program = r'''
 #include <atomic>
 #include <cassert>

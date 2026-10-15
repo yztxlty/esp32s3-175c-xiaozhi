@@ -50,7 +50,18 @@ MusicPlayer::MusicPlayer() : demuxer_(std::make_unique<OggDemuxer>()) {
     demuxer_->OnDemuxerFinished([this](const uint8_t* data, int sample_rate, size_t size) {
         Decode(data, sample_rate, size);
     });
-    queue_ = xQueueCreate(8, sizeof(MusicChunk*));
+}
+
+bool MusicPlayer::Prepare() {
+    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+    return PrepareLocked();
+}
+
+bool MusicPlayer::PrepareLocked() {
+    if (available_) return true;
+    running_ = true;
+    // 有界压缩音频预缓存：最多 256 KiB，吸收网络突发，避免解码背压阻塞控制消息。
+    queue_ = xQueueCreate(64, sizeof(MusicChunk*));
     state_queue_ = xQueueCreate(1, sizeof(PlaybackState));
     // ESP-IDF 原生环形缓冲，预留 3 秒单声道 PCM 和帧头；不缓存整曲。
     pcm_buffer_ = xRingbufferCreateWithCaps(
@@ -68,24 +79,44 @@ MusicPlayer::MusicPlayer() : demuxer_(std::make_unique<OggDemuxer>()) {
     }
     if (task_ == nullptr || output_task_ == nullptr) {
         ESP_LOGE(TAG, "Unable to allocate independent music worker");
-        running_ = false;
-        return;
+        ReleaseLocked();
+        return false;
     }
     available_ = true;
+    return true;
 }
 
-MusicPlayer::~MusicPlayer() {
+MusicPlayer::~MusicPlayer() { Release(); }
+
+void MusicPlayer::Release() {
+    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+    ReleaseLocked();
+}
+
+void MusicPlayer::ReleaseLocked() {
     available_ = false;
     running_ = false;
     Stop();
     while (!decode_stopped_ || !output_stopped_) vTaskDelay(pdMS_TO_TICKS(10));
+    std::lock_guard<std::mutex> feed_lock(feed_mutex_);
     if (queue_) vQueueDelete(queue_);
     if (state_queue_) vQueueDelete(state_queue_);
     if (pcm_buffer_) vRingbufferDeleteWithCaps(pcm_buffer_);
+    queue_ = nullptr;
+    state_queue_ = nullptr;
+    pcm_buffer_ = nullptr;
+    task_ = nullptr;
+    output_task_ = nullptr;
+    buffered_samples_ = 0;
+    queued_end_epoch_ = 0;
+    played_samples_ = 0;
+    played_ms_ = 0;
+    ESP_LOGI(TAG, "Music cache released");
 }
 
 void MusicPlayer::Begin(uint32_t epoch, int frame_duration_ms, double discard_ms, bool start_paused) {
-    if (!available_) {
+    std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
+    if (!PrepareLocked()) {
         if (on_state_) on_state_(epoch, "FAILED");
         return;
     }
@@ -108,6 +139,7 @@ void MusicPlayer::Begin(uint32_t epoch, int frame_duration_ms, double discard_ms
 }
 
 bool MusicPlayer::Feed(const uint8_t* data, size_t size, uint32_t expected_epoch) {
+    std::lock_guard<std::mutex> lock(feed_mutex_);
     const auto epoch = active_epoch_.load();
     if ((expected_epoch && expected_epoch != epoch) || !available_ || epoch == 0 || data == nullptr || size == 0 || size > sizeof(MusicChunk::data)) return false;
     auto* chunk = static_cast<MusicChunk*>(
@@ -115,17 +147,18 @@ bool MusicPlayer::Feed(const uint8_t* data, size_t size, uint32_t expected_epoch
     if (!chunk) return false;
     *chunk = MusicChunk{.epoch = epoch, .size = size, .end = false};
     std::memcpy(chunk->data, data, size);
-    if (xQueueSend(queue_, &chunk, pdMS_TO_TICKS(500)) == pdTRUE) return true;
+    if (xQueueSend(queue_, &chunk, 0) == pdTRUE) return true;
     heap_caps_free(chunk);
     return false;
 }
 bool MusicPlayer::FeedEnd(uint32_t expected_epoch) {
+    std::lock_guard<std::mutex> lock(feed_mutex_);
     const auto epoch = active_epoch_.load();
     if ((expected_epoch && expected_epoch != epoch) || !available_ || epoch == 0) return false;
     auto* chunk = static_cast<MusicChunk*>(
         heap_caps_malloc(sizeof(MusicChunk), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     if (chunk) *chunk = MusicChunk{.epoch = epoch, .size = 0, .end = true};
-    if (chunk && xQueueSend(queue_, &chunk, pdMS_TO_TICKS(1000)) == pdTRUE) return true;
+    if (chunk && xQueueSend(queue_, &chunk, 0) == pdTRUE) return true;
     heap_caps_free(chunk);
     return false;
 }
@@ -303,9 +336,11 @@ void MusicPlayer::QueueState(uint32_t epoch, const char* state) {
 }
 
 void MusicPlayer::DispatchState() {
+    std::unique_lock<std::mutex> lock(lifecycle_mutex_);
     PlaybackState event{};
-    if (state_queue_ && xQueueReceive(state_queue_, &event, 0) == pdTRUE && on_state_)
-        on_state_(event.epoch, event.state);
+    const bool received = state_queue_ && xQueueReceive(state_queue_, &event, 0) == pdTRUE;
+    lock.unlock();
+    if (received && on_state_) on_state_(event.epoch, event.state);
 }
 
 void MusicPlayer::Fail(uint32_t epoch) {
@@ -321,6 +356,7 @@ void MusicPlayer::Stop() {
         std::lock_guard<std::mutex> output_lock(output_mutex_);
         playing_epoch_ = 0;
     }
+    std::lock_guard<std::mutex> feed_lock(feed_mutex_);
     MusicChunk* chunk = nullptr;
     while (queue_ && xQueueReceive(queue_, &chunk, 0) == pdTRUE) heap_caps_free(chunk);
 }

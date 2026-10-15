@@ -64,6 +64,8 @@ private:
     bool resume_sent_ = false;
     std::atomic_uint32_t resume_epoch_{0};
     std::atomic_bool running_{false};
+    std::atomic_uint32_t stop_pending_{0};
+    std::atomic_bool requested_paused_{false};
     std::atomic_bool busy_{false};
     std::atomic_bool availability_known_{false};
     std::atomic<MusicUiState> ui_state_{MusicUiState::kDisconnected};
@@ -74,6 +76,8 @@ private:
     void HandleText(const char* data, size_t size);
     void HandleBinary(const uint8_t* data, size_t size);
     bool Send(const std::string& text);
+    bool RequestStop(const char* reason);
+    bool HandleStopAcknowledgement(uint32_t stopped_epoch);
     void ReloadCredentials();
     void ReportPlaybackState(const char* state, uint32_t expected_epoch = 0);
     void SetUiState(MusicUiState state);

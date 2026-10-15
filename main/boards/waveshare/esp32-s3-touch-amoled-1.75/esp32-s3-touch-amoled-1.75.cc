@@ -273,6 +273,8 @@ private:
     uint8_t music_wave_phase_ = 0;
     uint8_t music_index_ = 0;
     std::unique_ptr<MusicClient> music_client_;
+    bool music_redraw_pending_ = false;
+    bool music_playback_page_active_ = false;
     bool showing_boot_logo_ = true;
     bool ygsoul_chat_message_is_system_ = true;
     bool ygsoul_assets_ready_ = false;
@@ -552,6 +554,12 @@ private:
                     if (page != YGSoulPage::kMusicPlaylist && page != YGSoulPage::kMusicPlayer) return;
                     DisplayLockGuard lock(this);
                     if (lock) {
+                        // 状态回调不能在按下期间销毁 LVGL 当前触控目标。
+                        if (music_progress_slider_ && lv_obj_has_state(music_progress_slider_, LV_STATE_PRESSED)) {
+                            music_redraw_pending_ = true;
+                            return;
+                        }
+                        music_redraw_pending_ = false;
                         launcher_state_.SetMusicCount(music_client_->GetTracks().size());
                         launcher_state_.SetMusicIndex(music_client_->GetSelectedIndex());
                         music_index_ = static_cast<uint8_t>(launcher_state_.music_index());
@@ -745,6 +753,19 @@ private:
         auto self = static_cast<CustomLcdDisplay*>(lv_timer_get_user_data(timer));
         if (!self || !self->music_client_ || !self->music_progress_slider_ || !self->music_elapsed_label_) return;
         const auto state = self->music_client_->GetUiState();
+        if (self->music_redraw_pending_ && !lv_obj_has_state(self->music_progress_slider_, LV_STATE_PRESSED)) {
+            self->music_redraw_pending_ = false;
+            Application::GetInstance().Schedule([self]() {
+                DisplayLockGuard lock(self);
+                if (!lock || self->launcher_state_.page() != YGSoulPage::kMusicPlayer) return;
+                if (self->music_progress_slider_ && lv_obj_has_state(self->music_progress_slider_, LV_STATE_PRESSED)) {
+                    self->music_redraw_pending_ = true;
+                    return;
+                }
+                self->RenderLauncher();
+            });
+            return;
+        }
         if (!lv_obj_has_state(self->music_progress_slider_, LV_STATE_PRESSED)) {
             const uint32_t position = self->music_client_->GetPositionMs();
             lv_slider_set_value(self->music_progress_slider_, static_cast<int>(position), LV_ANIM_OFF);
@@ -1177,7 +1198,7 @@ private:
         const bool playing = state == MusicUiState::kPlaying || state == MusicUiState::kBuffering;
         CreateIcon(launcher_content_, FONT_AWESOME_WIFI, 170, 32, 50,
                    playing ? lv_color_hex(0x4AF0A1) : lv_color_hex(0xFFB449));
-        CreateLabel(launcher_content_, playing ? "播放中" : "已暂停", 214, 33, 140, lv_color_white(), LV_TEXT_ALIGN_LEFT);
+        CreateLabel(launcher_content_, state == MusicUiState::kBuffering ? "缓存中" : (playing ? "播放中" : "已暂停"), 214, 33, 140, lv_color_white(), LV_TEXT_ALIGN_LEFT);
         CreateCover(launcher_content_, 155, 70, 156);
         auto title = CreateLabel(launcher_content_, tracks[music_index_].title.c_str(), 83, 236, 300, lv_color_white());
         lv_obj_set_height(title, 34);
@@ -1349,6 +1370,9 @@ private:
     }
 
     void RenderLauncher() {
+        const bool music_page = launcher_state_.page() == YGSoulPage::kMusicPlayer;
+        if (music_playback_page_active_ && !music_page && music_client_) music_client_->StopPlayback();
+        music_playback_page_active_ = music_page;
         Application::GetInstance().SetMusicPlayerVisible(launcher_state_.page() == YGSoulPage::kMusicPlayer);
         if (launcher_panel_ == nullptr) return;
         const int64_t render_started = esp_timer_get_time();
@@ -1377,6 +1401,8 @@ private:
     }
 
     void HideLauncher() {
+        if (music_playback_page_active_ && music_client_) music_client_->StopPlayback();
+        music_playback_page_active_ = false;
         Application::GetInstance().SetMusicPlayerVisible(false);
         StopGalleryAnimation();
         StopMusicProgress();
