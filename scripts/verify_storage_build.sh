@@ -43,8 +43,8 @@ echo "application: $app_bytes bytes, free: $((max_image_bytes - app_bytes)) byte
 echo "assets: $assets_bytes bytes, free: $((max_image_bytes - assets_bytes)) bytes"
 shasum -a 256 "$app_image" "$assets_image" "$partition_image"
 content_bytes="$(wc -c < "$content_image" | tr -d ' ')"
-if (( content_bytes != 12 * 1024 * 1024 )); then
-    echo "content image must exactly fill 12MiB: $content_bytes bytes" >&2
+if (( content_bytes != 6 * 1024 * 1024 )); then
+    echo "content image must exactly fill its 6MiB partition: $content_bytes bytes" >&2
     exit 1
 fi
 shasum -a 256 "$content_image"
