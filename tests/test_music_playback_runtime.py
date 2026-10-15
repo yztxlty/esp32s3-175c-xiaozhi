@@ -215,7 +215,7 @@ def test_fast_seek_reply_cannot_be_cancelled_after_send(tmp_path):
 enum class MusicUiState {kPlaying,kPaused,kBuffering,kReady,kFailed};
 struct MusicClient {
  std::atomic<MusicUiState> ui_state_{MusicUiState::kPlaying};
- std::atomic_uint32_t stream_epoch_{1};
+ std::atomic_uint32_t stream_epoch_{1};std::atomic_uint32_t seek_pending_{0};
  struct Player {bool active=true;void Stop(){active=false;}} player_;
  bool Seek(uint32_t);
  void SetUiState(MusicUiState s){ui_state_=s;}

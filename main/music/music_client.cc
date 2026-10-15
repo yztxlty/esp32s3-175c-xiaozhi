@@ -168,7 +168,9 @@ bool MusicClient::Seek(uint32_t position_ms) {
     const auto state = ui_state_.load();
     if (state != MusicUiState::kPlaying && state != MusicUiState::kPaused &&
         state != MusicUiState::kBuffering) return false;
-    stream_epoch_ = 0;
+    const auto previous = stream_epoch_.exchange(0);
+    const auto base = previous ? previous : seek_pending_.load();
+    seek_pending_ = 0x80000000u | ((base & 0x7fffffffu) + 1);
     player_.Stop();
     SetUiState(MusicUiState::kBuffering);
     const bool sent = Send("{\"type\":\"music.playback.seek\",\"positionMs\":" +
@@ -179,6 +181,7 @@ bool MusicClient::Seek(uint32_t position_ms) {
 
 bool MusicClient::RequestStop(const char* reason) {
     stop_pending_.fetch_add(1);
+    seek_pending_ = 0;
     player_.Release();
     const bool sent = Send(std::string("{\"type\":\"music.playback.stop\",\"reason\":\"") + reason + "\"}");
     if (!sent) {
@@ -215,6 +218,7 @@ bool MusicClient::StopPlayback() {
 }
 
 void MusicClient::SetUiState(MusicUiState state) {
+    if (state != MusicUiState::kBuffering) seek_pending_ = 0;
     if (ui_state_.exchange(state) != state && on_changed_) on_changed_();
 }
 
@@ -261,7 +265,11 @@ void MusicClient::HandleText(const char* data, size_t size) {
         auto* playback = cJSON_GetObjectItem(root, "playbackId");
         std::lock_guard<std::mutex> lock(mutex_);
         const auto current = stream_epoch_.load();
-        if ((cJSON_IsNumber(message_epoch) && message_epoch->valuedouble != current) ||
+        const bool seek_error = strcmp(type->valuestring, "music.error") == 0 &&
+            seek_pending_ != 0 && stop_pending_ == 0 && cJSON_IsNumber(message_epoch) &&
+            message_epoch->valuedouble == seek_pending_.load() &&
+            cJSON_IsString(playback) && playback_id_ == playback->valuestring;
+        if ((!seek_error && cJSON_IsNumber(message_epoch) && message_epoch->valuedouble != current) ||
             (!cJSON_IsNumber(message_epoch) && (current & 0x80000000u)) ||
             (cJSON_IsString(playback) && playback_id_ != playback->valuestring)) {
             cJSON_Delete(root);
@@ -307,7 +315,10 @@ void MusicClient::HandleText(const char* data, size_t size) {
         auto* request = cJSON_GetObjectItem(root, "requestId");
         if (cJSON_IsString(request)) {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (resume_request_id_ != request->valuestring) { cJSON_Delete(root); return; }
+            auto* active_playback = cJSON_GetObjectItem(root, "playbackId");
+            const bool continuing = (stream_epoch_ != 0 || seek_pending_ != 0) && stop_pending_ == 0 &&
+                cJSON_IsString(active_playback) && playback_id_ == active_playback->valuestring;
+            if (resume_request_id_ != request->valuestring && !continuing) { cJSON_Delete(root); return; }
         }
         auto* epoch = cJSON_GetObjectItem(root, "streamEpoch");
         auto* duration = cJSON_GetObjectItem(root, "frameDurationMs");
@@ -318,6 +329,9 @@ void MusicClient::HandleText(const char* data, size_t size) {
         if (cJSON_IsNumber(epoch)) {
             {
                 std::lock_guard<std::mutex> lock(mutex_);
+                if (seek_pending_ != 0 && cJSON_IsString(playback) && playback_id_ == playback->valuestring &&
+                    epoch->valuedouble != seek_pending_.load()) { cJSON_Delete(root); return; }
+                seek_pending_ = 0;
                 if (cJSON_IsString(playback)) playback_id_ = playback->valuestring;
                 stream_epoch_ = static_cast<uint32_t>(epoch->valuedouble);
                 if (cJSON_IsString(request)) resume_epoch_ = stream_epoch_.load();
@@ -377,10 +391,13 @@ void MusicClient::HandleText(const char* data, size_t size) {
         auto* request = cJSON_GetObjectItem(root, "requestId");
         if (cJSON_IsString(request)) {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (resume_request_id_ != request->valuestring) { cJSON_Delete(root); return; }
+            auto* active_playback = cJSON_GetObjectItem(root, "playbackId");
+            const bool continuing = (stream_epoch_ != 0 || seek_pending_ != 0) && stop_pending_ == 0 &&
+                cJSON_IsString(active_playback) && playback_id_ == active_playback->valuestring;
+            if (resume_request_id_ != request->valuestring && !continuing) { cJSON_Delete(root); return; }
         }
         auto* code = cJSON_GetObjectItem(root, "code");
-        const bool confirmation_failed = (cJSON_IsNumber(code) && code->valueint == 17318) ||
+        const bool confirmation_failed = (cJSON_IsNumber(code) && code->valueint == 17318 && seek_pending_ == 0) ||
             (cJSON_IsString(code) && strcmp(code->valuestring, "STATE_CONFIRM_FAILED") == 0);
         if (!confirmation_failed) {
             SetUiState(MusicUiState::kFailed);

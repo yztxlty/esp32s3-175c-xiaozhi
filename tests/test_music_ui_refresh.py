@@ -100,3 +100,89 @@ def test_stopped_client_rejects_started_before_and_after_buffer_creation():
     assert '!running_' in started[:started.index('player_.Begin(')]
     assert '!running_' in started[started.index('player_.Begin('):]
     assert 'player_.Release();' in started
+
+
+def test_seek_after_resume_completion_keeps_active_playback(tmp_path):
+    source=(ROOT/'main/music/music_client.cc').read_text()
+    start=source.index('} else if (strcmp(type->valuestring, "music.playback.started")')
+    code=source[source.index('        auto* request =',start):source.index('        auto* epoch =',start)]
+    seek=source[source.index('bool MusicClient::Seek('):source.index('bool MusicClient::RequestStop(')]
+    cancel=source[source.index('void MusicClient::CancelResume('):source.index('bool MusicClient::TogglePlayback(')]
+    cpp=tmp_path/'resume_seek.cc'
+    cpp.write_text(r'''
+#include <cassert>
+#include <atomic>
+#include <mutex>
+#include <string>
+#include <cstring>
+struct cJSON {const char* valuestring;};
+struct Root {cJSON request,playback;};
+cJSON* cJSON_GetObjectItem(Root* r,const char* key){return std::strcmp(key,"requestId")==0?&r->request:&r->playback;}
+bool cJSON_IsString(cJSON* p){return p&&p->valuestring;}
+void cJSON_Delete(Root*){}
+enum class MusicUiState{kPlaying,kPaused,kBuffering,kFailed};
+struct MusicClient {
+ std::mutex mutex_;std::string resume_request_id_,playback_id_="active";std::atomic_uint32_t stream_epoch_{7},stop_pending_{0};std::atomic_uint32_t seek_pending_{0};bool accepted=false;bool resume_sent_=false;std::atomic_uint32_t resume_epoch_{0};
+ std::atomic<MusicUiState> ui_state_{MusicUiState::kPlaying};
+ struct Player {void Stop(){}} player_;
+ void SetUiState(MusicUiState state){ui_state_=state;}
+ bool Send(const std::string&){return true;}
+ bool Seek(uint32_t);void CancelResume();
+ void Receive(Root* root){
+''' + code + r'''
+ accepted=true;}
+};
+''' + seek + cancel + r'''
+int main(){
+ Root seek{{"completed-resume"},{"active"}};MusicClient active;active.Receive(&seek);assert(active.accepted);
+ Root stale{{"old-request"},{"other"}};MusicClient cancelled;cancelled.Receive(&stale);assert(!cancelled.accepted);
+ MusicClient touch;touch.resume_request_id_="completed-resume";touch.CancelResume();assert(touch.Seek(5000));touch.Receive(&seek);assert(touch.accepted);
+ MusicClient stopped;stopped.stream_epoch_=0;stopped.Receive(&seek);assert(!stopped.accepted);
+ MusicClient exiting;exiting.stop_pending_=1;exiting.Receive(&seek);assert(!exiting.accepted);
+ MusicClient fresh;fresh.resume_request_id_="old-request";fresh.Receive(&stale);assert(fresh.accepted);
+ Root app{{nullptr},{"other"}};MusicClient remote;remote.Receive(&app);assert(remote.accepted);
+}
+''')
+    binary=tmp_path/'resume_seek'
+    subprocess.run(['c++','-std=c++17',str(cpp),'-o',str(binary)],check=True)
+    subprocess.run([str(binary)],check=True)
+
+
+def test_seek_errors_keep_generation_and_resume_correlation(tmp_path):
+    source=(ROOT/'main/music/music_client.cc').read_text()
+    control=source[source.index('    const bool stream_control ='):source.index('    if (strcmp(type->valuestring, "music.hello")')]
+    start=source.index('} else if (strcmp(type->valuestring, "music.error")')
+    correlation=source[source.index('        auto* request =',start):source.index('        auto* code =',start)]
+    started_pos=source.index('        if (cJSON_IsNumber(epoch))')
+    gate=source[started_pos+len('        if (cJSON_IsNumber(epoch)) {'):source.index('                if (cJSON_IsString(playback)) playback_id_',started_pos)]
+    cpp=tmp_path/'seek_error.cc'
+    cpp.write_text(r'''
+#include <atomic>
+#include <cassert>
+#include <mutex>
+#include <string>
+#include <cstring>
+struct cJSON {const char* valuestring=nullptr;double valuedouble=0;bool number=false;};
+struct Root {cJSON request{"completed"},playback{"active"},epoch{nullptr,2147483656.0,true};};
+cJSON* cJSON_GetObjectItem(Root* r,const char* key){if(!strcmp(key,"requestId"))return &r->request;if(!strcmp(key,"playbackId"))return &r->playback;return &r->epoch;}
+bool cJSON_IsString(cJSON* p){return p&&p->valuestring;}bool cJSON_IsNumber(cJSON* p){return p&&p->number;}
+void cJSON_Delete(Root*){}
+struct Client {std::mutex mutex_;std::string resume_request_id_,playback_id_="active";
+ std::atomic_uint32_t stream_epoch_{2147483656u},seek_pending_{0},stop_pending_{0};bool accepted=false;
+ void Receive(Root* root){cJSON t{"music.error"};auto* type=&t;
+''' + control + correlation + r'''
+ accepted=true;}
+ void Started(Root* root){auto* epoch=&root->epoch;auto* playback=&root->playback;
+''' + gate + r'''
+ accepted=true;}}
+};
+int main(){Root error;Client active;active.Receive(&error);assert(active.accepted);
+ Client pending;pending.stream_epoch_=0;pending.seek_pending_=2147483656u;pending.Receive(&error);assert(pending.accepted);
+ Client stale;stale.stream_epoch_=0;stale.seek_pending_=2147483657u;stale.Receive(&error);assert(!stale.accepted);
+ Client rapid;rapid.stream_epoch_=0;rapid.seek_pending_=2147483657u;rapid.Started(&error);assert(!rapid.accepted&&rapid.seek_pending_==2147483657u);error.epoch.valuedouble=2147483657.0;rapid.Receive(&error);assert(rapid.accepted);
+ Client other;error.playback.valuestring="other";other.Receive(&error);assert(!other.accepted);
+}
+''')
+    binary=tmp_path/'seek_error'
+    subprocess.run(['c++','-std=c++17',str(cpp),'-o',str(binary)],check=True)
+    subprocess.run([str(binary)],check=True)

@@ -66,6 +66,7 @@ private:
     std::atomic_bool running_{false};
     std::atomic_uint32_t stop_pending_{0};
     std::atomic_bool requested_paused_{false};
+    std::atomic_uint32_t seek_pending_{0};
     std::atomic_bool busy_{false};
     std::atomic_bool availability_known_{false};
     std::atomic<MusicUiState> ui_state_{MusicUiState::kDisconnected};
