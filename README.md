@@ -211,3 +211,9 @@ git status --short
 ## 致谢
 
 本项目基于 XiaoZhi ESP32 开源项目，感谢原项目及相关开源组件作者对 AI 硬件生态的贡献。
+
+## 1.0.119 角色头像处理的运行内存边界
+
+头像准备任务保留8KB内部内存栈，Flash文件及NVS操作不迁移到外部栈；4KB下载数据缓冲显式使用外部内存，并在所有出口释放。动画、图库和表盘任务继续使用原12KB栈，不共用本次缩减。缓冲申请失败不会覆盖准备文件，任务创建失败返回 `role_visual_worker_memory_insufficient`，与正在执行其他任务的忙状态区分。
+
+回归测试为 `tests/test_content_command_dedup.py` 和 `tests/test_role_visual_download_memory.py`；除宿主测试外，发布须在实际语音运行后不复位连续下载，核对设备回执、原配置保持与 `Content worker completed` 的最小栈余量。2026-10-17实测10轮成功，最小剩余4508字节；不把单次重启后成功当作暖态故障修复证据。
