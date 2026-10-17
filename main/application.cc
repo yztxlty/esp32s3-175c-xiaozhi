@@ -874,6 +874,8 @@ void Application::InitializeManagementClient() {
         auto incoming = cJSON_Parse(message.c_str());
         auto incoming_payload = incoming ? cJSON_GetObjectItem(incoming, "payload") : nullptr;
         auto incoming_command = incoming_payload ? cJSON_GetObjectItem(incoming_payload, "command") : nullptr;
+        const bool role_visual_prepare = cJSON_IsString(incoming_command) &&
+            strcmp(incoming_command->valuestring, "prepareRoleVisual") == 0;
         const bool animation_apply = cJSON_IsString(incoming_command) &&
             strcmp(incoming_command->valuestring, "applyRoleAnimations") == 0;
         const bool content_apply = animation_apply || (cJSON_IsString(incoming_command) &&
@@ -918,13 +920,14 @@ void Application::InitializeManagementClient() {
                     if (root != nullptr) job->app->HandleCustomMessage(root);
                     cJSON_Delete(root);
                     if (job->transfer) ContentStorage::GetInstance().EndTransfer();
+                    ESP_LOGI(TAG, "Content worker completed: stack_free=%u", static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
                     {
                         std::lock_guard<std::mutex> lock(job->app->mutex_);
                         job->app->animation_worker_request_id_.clear();
                         job->app->animation_worker_active_ = false;
                     }
                     vTaskDeleteWithCaps(nullptr);
-                }, "role_anim_apply", 12288, work, 2, nullptr,
+                }, "role_anim_apply", role_visual_prepare ? 8192 : 12288, work, 2, nullptr,
                 MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) != pdPASS) {
                 delete work;
                 if (!animation_apply) ContentStorage::GetInstance().EndTransfer();
@@ -939,7 +942,7 @@ void Application::InitializeManagementClient() {
                 auto result = cJSON_AddObjectToObject(reply, "payload");
                 cJSON_AddStringToObject(result, "requestId", request.c_str());
                 cJSON_AddStringToObject(result, "status", "FAILED");
-                cJSON_AddStringToObject(result, "errorCode", animation_apply ? "role_animation_device_busy" : "device_content_busy");
+                cJSON_AddStringToObject(result, "errorCode", role_visual_prepare ? "role_visual_worker_memory_insufficient" : (animation_apply ? "role_animation_device_busy" : "device_content_busy"));
                 auto reported = cJSON_AddObjectToObject(result, "reported");
                 cJSON_AddStringToObject(reported, "animationBusyReason", "CONTENT_WORKER_ALLOCATION");
                 char* body = cJSON_PrintUnformatted(reply);

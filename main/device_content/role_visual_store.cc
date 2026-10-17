@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <esp_heap_caps.h>
 #include <mbedtls/sha256.h>
 #include <esp_log.h>
 
@@ -53,12 +55,27 @@ bool RoleVisualStore::Prepare(const std::string& resource_id, int version,
     const std::string path = SlotPath(slot, format);
     auto http = Board::GetInstance().GetNetwork()->CreateHttp(3);
     http->SetTimeout(15000);
-    if (!http->Open("GET", url) || http->GetStatusCode() != 200 ||
-        http->GetBodyLength() != expected_bytes) {
+    const bool opened = http->Open("GET", url);
+    const int status = opened ? http->GetStatusCode() : 0;
+    const size_t declared_bytes = opened && status == 200 ? http->GetBodyLength() : 0;
+    if (!opened || status != 200 || declared_bytes != expected_bytes) {
+        ESP_LOGE(TAG, "Role image response rejected: opened=%d status=%d expected=%u declared=%u error=%d",
+                 opened, status, static_cast<unsigned>(expected_bytes),
+                 static_cast<unsigned>(declared_bytes), http->GetLastError());
         http->Close();
         return false;
     }
 
+    // 下载缓冲使用外部内存，任务栈保留内部内存以安全执行 Flash 文件与 NVS 操作。
+    constexpr size_t kDownloadBufferBytes = 4096;
+    std::unique_ptr<char, decltype(&heap_caps_free)> buffer(
+        static_cast<char*>(heap_caps_malloc(kDownloadBufferBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)),
+        heap_caps_free);
+    if (!buffer) {
+        ESP_LOGE(TAG, "Role image buffer allocation failed");
+        http->Close();
+        return false;
+    }
     FILE* file = fopen(path.c_str(), "wb");
     if (file == nullptr) {
         http->Close();
@@ -69,20 +86,19 @@ bool RoleVisualStore::Prepare(const std::string& resource_id, int version,
     mbedtls_sha256_init(&sha);
     mbedtls_sha256_starts(&sha, 0);
     unsigned char first[4] = {};
-    char buffer[4096];
     size_t total = 0;
     bool ok = true;
     while (total < expected_bytes) {
         if (ContentStorage::GetInstance().TransferCancelled()) { ok = false; break; }
-        const int read = http->Read(buffer, std::min(sizeof(buffer), expected_bytes - total));
-        if (read <= 0 || fwrite(buffer, 1, read, file) != static_cast<size_t>(read)) {
+        const int read = http->Read(buffer.get(), std::min(kDownloadBufferBytes, expected_bytes - total));
+        if (read <= 0 || fwrite(buffer.get(), 1, read, file) != static_cast<size_t>(read)) {
             ok = false;
             break;
         }
         if (total < sizeof(first)) {
-            memcpy(first + total, buffer, std::min<size_t>(read, sizeof(first) - total));
+            memcpy(first + total, buffer.get(), std::min<size_t>(read, sizeof(first) - total));
         }
-        mbedtls_sha256_update(&sha, reinterpret_cast<unsigned char*>(buffer), read);
+        mbedtls_sha256_update(&sha, reinterpret_cast<unsigned char*>(buffer.get()), read);
         total += read;
     }
     const bool valid_format = format == "eaf"
